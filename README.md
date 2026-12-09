@@ -28,6 +28,6 @@ Keep your Transmission RPC port restricted to trusted networks. Prefer HTTPS or 
 
 ## Links
 
-[Release notes](docs/releases/v0.1.0.md) · [Issues & requests](https://github.com/StanleyLl0yd/tremana/issues) · [Security](SECURITY.md) · [MIT license](LICENSE)
+[Official project page](https://stanleyll0yd.github.io/en/apps/tremana/) · [Release notes](docs/releases/v0.1.0.md) · [Issues & requests](https://github.com/StanleyLl0yd/tremana/issues) · [Security](SECURITY.md) · [MIT license](LICENSE)
 
 TreMana is an independent third-party client, not affiliated with Transmission or Keenetic.

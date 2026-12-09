@@ -28,6 +28,6 @@
 
 ## Ссылки
 
-[Примечания к выпуску](docs/releases/v0.1.0.md) · [Ошибки и предложения](https://github.com/StanleyLl0yd/tremana/issues) · [Безопасность](SECURITY.md) · [Лицензия MIT](LICENSE)
+[Официальная страница проекта](https://stanleyll0yd.github.io/ru/apps/tremana/) · [Примечания к выпуску](docs/releases/v0.1.0.md) · [Ошибки и предложения](https://github.com/StanleyLl0yd/tremana/issues) · [Безопасность](SECURITY.md) · [Лицензия MIT](LICENSE)
 
 TreMana — независимый сторонний клиент, не связанный с проектами Transmission и Keenetic.
