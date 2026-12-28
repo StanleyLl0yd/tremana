@@ -20,11 +20,10 @@ struct TreManaApp: App {
 
     var body: some Scene {
         Window("TreMana", id: "main") {
-            ContentView()
-                .environment(model)
+            ContentView(model: model)
                 .environment(\.locale, interfaceLocale)
                 .preferredColorScheme(preferredAppearance)
-                .frame(minWidth: 840, minHeight: 560)
+                .frame(minWidth: 520, minHeight: 260)
         }
         .defaultSize(width: 1140, height: 740)
 

@@ -27,10 +27,10 @@ public struct TransmissionCapabilities: Sendable, Equatable {
     // Newer RPC protocols require a separate adapter before enabling the feature.
     public var supportsSequentialPieces: Bool { false }
 
-    // The server exposes files-wanted/files-unwanted, but an autonomous
-    // strict queue controller is not yet implemented in TreMana.
+    // TreMana advances selected files using files-wanted/files-unwanted.
+    // While the Mac is asleep or the application is closed, the next file waits.
     public var supportsFileSelection: Bool { supportsLegacyRPC }
-    public var hasStrictFileQueueController: Bool { false }
+    public var hasStrictFileQueueController: Bool { supportsLegacyRPC }
 }
 
 public struct TransmissionTorrent: Decodable, Identifiable, Sendable {
@@ -54,6 +54,11 @@ public struct TransmissionTorrent: Decodable, Identifiable, Sendable {
     public let peersGettingFromUs: Int?
     public let queuePosition: Int?
     public let errorString: String
+    public let fileStats: [TransmissionTorrentFileStat]?
+
+    public var filePrioritySummary: TorrentFilePrioritySummary {
+        TorrentFilePrioritySummary(fileStats: fileStats)
+    }
 
     public init(
         id: Int,
@@ -75,7 +80,8 @@ public struct TransmissionTorrent: Decodable, Identifiable, Sendable {
         peersConnected: Int? = nil,
         peersSendingToUs: Int? = nil,
         peersGettingFromUs: Int? = nil,
-        queuePosition: Int? = nil
+        queuePosition: Int? = nil,
+        fileStats: [TransmissionTorrentFileStat]? = nil
     ) {
         self.id = id
         self.name = name
@@ -97,6 +103,7 @@ public struct TransmissionTorrent: Decodable, Identifiable, Sendable {
         self.peersSendingToUs = peersSendingToUs
         self.peersGettingFromUs = peersGettingFromUs
         self.queuePosition = queuePosition
+        self.fileStats = fileStats
     }
 
     public var statusDescription: String {
