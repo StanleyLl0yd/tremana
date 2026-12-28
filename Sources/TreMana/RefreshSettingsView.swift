@@ -38,8 +38,9 @@ struct RefreshSettingsView: View {
                     CompactFormRow("Interface language") {
                         Picker("Interface language", selection: $preferredLanguage) {
                             Text("System (automatic)").tag(LanguagePreference.automatic)
-                            Text("English").tag("en")
-                            Text("Русский").tag("ru")
+                            ForEach(LanguagePreference.languages, id: \.code) { language in
+                                Text(verbatim: language.name).tag(language.code)
+                            }
                         }
                         .pickerStyle(.menu)
                         .labelsHidden()

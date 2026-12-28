@@ -33,8 +33,8 @@ struct TreManaApp: App {
                 .preferredColorScheme(preferredAppearance)
         }
         .commands {
-            CommandMenu("Torrents") {
-                Button("Refresh Torrent List") {
+            CommandMenu(InterfaceStrings.lookup("Torrents", locale: interfaceLocale)) {
+                Button(InterfaceStrings.lookup("Refresh Torrent List", locale: interfaceLocale)) {
                     Task { await model.refresh() }
                 }
                 .keyboardShortcut("r", modifiers: [.command])
