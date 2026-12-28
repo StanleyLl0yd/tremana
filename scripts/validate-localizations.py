@@ -56,7 +56,7 @@ def main() -> int:
             if set(parse(info)) != info_keys:
                 raise ValueError(f"{language}: InfoPlist.strings keys differ")
             for key, value in values.items():
-                if FORMAT.findall(key) != FORMAT.findall(value):
+                if "%" in FORMAT.sub("", value) or FORMAT.findall(key) != FORMAT.findall(value):
                     raise ValueError(f"{language}: format mismatch for {key}")
             print(f"{language}: {sum(p.stat().st_size for p in info.parent.glob('*.strings'))} bytes")
         print(f"Localization parity: {len(base)} keys × {len(LANGUAGES)} languages")

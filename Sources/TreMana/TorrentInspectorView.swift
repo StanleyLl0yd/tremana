@@ -443,8 +443,8 @@ struct TorrentInspectorView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled((row.node.children ?? []).isEmpty)
-                .help(expandedFileFolderIDs.contains(row.node.id)
-                    ? "Collapse folder" : "Expand folder")
+                .help(LocalizedStringKey(expandedFileFolderIDs.contains(row.node.id)
+                    ? "Collapse folder" : "Expand folder"))
             } else {
                 Color.clear.frame(width: 13, height: 20)
             }
@@ -495,7 +495,7 @@ struct TorrentInspectorView: View {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(alignment: .firstTextBaseline, spacing: 12) {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(stat.host ?? stat.announce ?? "Tracker")
+                                    Text(stat.host ?? stat.announce ?? InterfaceStrings.lookup("Tracker", locale: interfaceLocale))
                                         .font(.subheadline.weight(.semibold))
                                         .lineLimit(1)
                                     if let announce = stat.announce {
@@ -548,7 +548,7 @@ struct TorrentInspectorView: View {
                 List {
                     ForEach(configured.indices, id: \.self) { index in
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(configured[index].announce ?? "Tracker")
+                            Text(configured[index].announce ?? InterfaceStrings.lookup("Tracker", locale: interfaceLocale))
                                 .font(.subheadline)
                                 .textSelection(.enabled)
                             if let tier = configured[index].tier {
@@ -666,8 +666,8 @@ struct TorrentInspectorView: View {
         let hours = value / 3600
         let minutes = (value % 3600) / 60
         return hours > 0
-            ? InterfaceStrings.duration("%lldh %lldm", hours, minutes, locale: interfaceLocale)
-            : InterfaceStrings.duration("%lldm %llds", minutes, value % 60, locale: interfaceLocale)
+            ? InterfaceStrings.integers("%lldh %lldm", hours, minutes, locale: interfaceLocale)
+            : InterfaceStrings.integers("%lldm %llds", minutes, value % 60, locale: interfaceLocale)
     }
 
     private func date(_ timestamp: Int?) -> String {

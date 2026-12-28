@@ -290,3 +290,4 @@
 "%lldh %lldm" = "%lldh %lldm";
 "%lldm" = "%lldm";
 "%lldm %llds" = "%lldm %llds";
+"RPC version %lld is not yet supported. TreMana currently supports RPC 16 and 17." = "RPC version %lld is not yet supported. TreMana currently supports RPC 16 and 17.";

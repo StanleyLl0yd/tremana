@@ -95,8 +95,8 @@
 "Refresh Torrent List" = "トレント一覧を更新";
 "Remaining" = "残り";
 "Remember this connection" = "この接続情報を保存";
-"Remove affects Transmission on the Keenetic. Choosing Delete Server Files permanently removes downloaded data from the server. This cannot be undone by TreMana." = "Keenetic上のTransmissionからトレントを削除します。「サーバ上のファイルも削除」を選ぶと、ダウンロード済みのデータがサーバから完全に削除されます。TreManaではこの操作を取り消せません。";
-"Remove Torrent and Delete Server Files" = "トレントとサーバ上のファイルも削除";
+"Remove affects Transmission on the Keenetic. Choosing Delete Server Files permanently removes downloaded data from the server. This cannot be undone by TreMana." = "Keenetic上のTransmissionからトレントを削除します。「トレントとサーバ上のファイルを削除」を選ぶと、ダウンロード済みのデータがサーバから完全に削除されます。TreManaではこの操作を取り消せません。";
+"Remove Torrent and Delete Server Files" = "トレントとサーバ上のファイルを削除";
 "Remove Torrent, Keep Files" = "ファイルを残してトレントを削除";
 "Remove Torrent…" = "トレントを削除…";
 "Removed torrent(s) and requested deletion of server data" = "トレントを削除し、サーバ上のデータの削除を要求しました";
@@ -289,3 +289,4 @@
 "%lldh %lldm" = "%lld時間%lld分";
 "%lldm" = "%lld分";
 "%lldm %llds" = "%lld分%lld秒";
+"RPC version %lld is not yet supported. TreMana currently supports RPC 16 and 17." = "RPCバージョン%lldにはまだ対応していません。TreManaはRPC 16と17に対応しています。";

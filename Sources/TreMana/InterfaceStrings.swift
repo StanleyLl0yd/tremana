@@ -9,12 +9,17 @@ enum InterfaceStrings {
         return bundle.localizedString(forKey: key, value: key, table: nil)
     }
 
-    static func duration(_ key: String, _ values: Int..., locale: Locale) -> String {
+    static func integers(_ key: String, _ values: Int..., locale: Locale) -> String {
         String(format: lookup(key, locale: locale), locale: locale, arguments: values.map { Int64($0) })
     }
 
     // Only the app-owned prefix is translated. Names and server responses are data.
     static func message(_ text: String, locale: Locale) -> String {
+        let versionKey = "RPC version %lld is not yet supported. TreMana currently supports RPC 16 and 17."
+        if text.hasPrefix("RPC version "), let version = Int(text.split(separator: " ").dropFirst(2).first ?? ""),
+           text == versionKey.replacingOccurrences(of: "%lld", with: String(version)) {
+            return integers(versionKey, version, locale: locale)
+        }
         for prefix in ["Added: ", "Already exists: ", "Transmission RPC error: ", "Transmission returned HTTP "] {
             if text.hasPrefix(prefix) {
                 return lookup(prefix, locale: locale) + String(text.dropFirst(prefix.count))

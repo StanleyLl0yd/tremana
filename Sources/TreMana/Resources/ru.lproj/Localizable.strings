@@ -290,3 +290,4 @@
 "%lldh %lldm" = "%lld ч %lld мин";
 "%lldm" = "%lld мин";
 "%lldm %llds" = "%lld мин %lld с";
+"RPC version %lld is not yet supported. TreMana currently supports RPC 16 and 17." = "Версия RPC %lld пока не поддерживается. TreMana поддерживает RPC 16 и 17.";

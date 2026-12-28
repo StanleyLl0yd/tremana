@@ -158,8 +158,8 @@ struct TorrentColumnCell: View {
             let h = seconds / 3600
             let m = (seconds % 3600) / 60
             return h > 0
-                ? InterfaceStrings.duration("%lldh %lldm", h, m, locale: interfaceLocale)
-                : InterfaceStrings.duration("%lldm", m, locale: interfaceLocale)
+                ? InterfaceStrings.integers("%lldh %lldm", h, m, locale: interfaceLocale)
+                : InterfaceStrings.integers("%lldm", m, locale: interfaceLocale)
         case -1:
             return "—"
         default:

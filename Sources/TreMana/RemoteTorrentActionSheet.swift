@@ -48,9 +48,9 @@ struct RemoteTorrentActionSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(request.kind == .move
+            Text(LocalizedStringKey(request.kind == .move
                  ? "Move Data on Transmission Server"
-                 : "Rename File or Folder on Transmission Server")
+                 : "Rename File or Folder on Transmission Server"))
                 .font(.title3.weight(.semibold))
 
             if let detail {
@@ -108,7 +108,7 @@ struct RemoteTorrentActionSheet: View {
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button(request.kind == .move ? "Move Server Data…" : "Rename Server Path…") {
+                Button(LocalizedStringKey(request.kind == .move ? "Move Server Data…" : "Rename Server Path…")) {
                     confirming = true
                 }
                 .keyboardShortcut(.defaultAction)
@@ -141,15 +141,15 @@ struct RemoteTorrentActionSheet: View {
             isPresented: $confirming,
             titleVisibility: .visible
         ) {
-            Button(request.kind == .move ? "Move Server Data" : "Rename Server Path",
+            Button(LocalizedStringKey(request.kind == .move ? "Move Server Data" : "Rename Server Path"),
                    role: .destructive) {
                 Task { await submit() }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(request.kind == .move
+            Text(LocalizedStringKey(request.kind == .move
                  ? "Transmission will move files on the Keenetic server. This may take time and cannot be undone by TreMana."
-                 : "Transmission will rename this file or folder on the server. Other clients may need to refresh their file lists.")
+                 : "Transmission will rename this file or folder on the server. Other clients may need to refresh their file lists."))
         }
     }
 
