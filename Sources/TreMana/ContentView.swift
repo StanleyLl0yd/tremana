@@ -331,6 +331,7 @@ private struct ToolbarActionButton: View {
 }
 
 private struct ConnectionView: View {
+    @Environment(\.locale) private var interfaceLocale
     let model: TreManaModel
     @Binding var measuredHeight: CGFloat
     @Binding var requiresScroll: Bool
@@ -515,16 +516,16 @@ private struct ConnectionView: View {
                 }
 
                 if let profileError = model.profileErrorMessage {
-                    Text(profileError)
+                    Text(verbatim: InterfaceStrings.message(profileError, locale: interfaceLocale))
                         .font(.caption)
                         .foregroundStyle(.red)
                         .padding(.horizontal, 4)
                 }
                 if let message = model.errorMessage {
-                    Text(message)
+                    Text(verbatim: InterfaceStrings.message(message, locale: interfaceLocale))
                         .font(.caption)
                         .foregroundStyle(.red)
-                        .accessibilityLabel("Connection error: \(message)")
+                        .accessibilityLabel("Connection error: \(InterfaceStrings.message(message, locale: interfaceLocale))")
                         .padding(.horizontal, 4)
                 }
             }
@@ -544,6 +545,7 @@ private struct ConnectionView: View {
 }
 
 private struct TorrentTableView: View {
+    @Environment(\.locale) private var interfaceLocale
     let model: TreManaModel
     let filter: TorrentFilter
     let searchText: String
@@ -805,23 +807,11 @@ private struct TorrentTableView: View {
                 if let footerMessage {
                     Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle")
                         .foregroundStyle(isError ? Color.red : Color.secondary)
-                    Group {
-                        if footerMessage == "Connection remembered securely" {
-                            Text("Connection remembered securely")
-                        } else if footerMessage == "File selection updated" {
-                            Text("File selection updated")
-                        } else if footerMessage == "Server move confirmed" {
-                            Text("Server move confirmed")
-                        } else if footerMessage == "Server path rename confirmed" {
-                            Text("Server path rename confirmed")
-                        } else {
-                            Text(footerMessage)
-                        }
-                    }
+                    Text(verbatim: InterfaceStrings.message(footerMessage, locale: interfaceLocale))
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .foregroundStyle(isError ? Color.red : Color.secondary)
-                        .help(LocalizedStringKey(footerMessage))
+                        .help(Text(verbatim: InterfaceStrings.message(footerMessage, locale: interfaceLocale)))
                 } else {
                     Label(LocalizedStringKey(model.isBusy ? "Applying…" : model.isRefreshing ? "Syncing…" : "Connected"),
                           systemImage: "checkmark.circle")
@@ -871,7 +861,7 @@ private struct TorrentTableView: View {
                     Text(last, format: .dateTime.hour().minute().second())
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
-                        .help("Last refreshed: \(last.formatted())")
+                        .help("Last refreshed: \(last.formatted(.dateTime.locale(interfaceLocale)))")
                 }
             }
             .font(.caption)
@@ -942,6 +932,7 @@ private enum TorrentSourceMode: Hashable {
 }
 
 private struct AddTorrentSheet: View {
+    @Environment(\.locale) private var interfaceLocale
     let model: TreManaModel
     @Environment(\.dismiss) private var dismiss
 
@@ -992,7 +983,7 @@ private struct AddTorrentSheet: View {
             Toggle("Start immediately", isOn: $startImmediately)
 
             if let fileError {
-                Text(fileError)
+                Text(verbatim: InterfaceStrings.message(fileError, locale: interfaceLocale))
                     .font(.caption)
                     .foregroundStyle(.red)
             }

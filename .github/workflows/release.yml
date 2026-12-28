@@ -99,9 +99,12 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" | grep -Fx "$RELEASE_VERSION"
           /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist" | grep -Fx '27.0'
           codesign --verify --strict "$app"
-          for locale in en ru; do
-            test -s "$app/Contents/Resources/$locale.lproj/Localizable.strings"
-            plutil -lint "$app/Contents/Resources/$locale.lproj/Localizable.strings"
+          for source in Sources/TreMana/Resources/*.lproj; do
+            for table in Localizable.strings InfoPlist.strings; do
+              packaged="$app/Contents/Resources/$(basename "$source")/$table"
+              plutil -lint "$packaged"
+              cmp "$source/$table" "$packaged"
+            done
           done
           test -x "$app/Contents/MacOS/TreMana"
           archs="$(lipo -archs "$app/Contents/MacOS/TreMana")"

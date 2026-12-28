@@ -9,6 +9,7 @@ struct RemoteTorrentActionRequest: Identifiable {
 }
 
 struct RemoteTorrentActionSheet: View {
+    @Environment(\.locale) private var interfaceLocale
     let model: TreManaModel
     @Environment(\.dismiss) private var dismiss
 
@@ -88,7 +89,7 @@ struct RemoteTorrentActionSheet: View {
                 ContentUnavailableView(
                     "Unable to load current server paths",
                     systemImage: "exclamationmark.triangle",
-                    description: Text(error ?? "Please reopen the action.")
+                    description: Text(verbatim: InterfaceStrings.message(error ?? "Please reopen the action.", locale: interfaceLocale))
                 )
             } else {
                 HStack {
@@ -98,7 +99,7 @@ struct RemoteTorrentActionSheet: View {
             }
 
             if let error, detail != nil {
-                Label(error, systemImage: "exclamationmark.triangle")
+                Label(InterfaceStrings.message(error, locale: interfaceLocale), systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.red)
                     .font(.callout)
             }

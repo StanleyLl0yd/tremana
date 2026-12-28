@@ -9,7 +9,7 @@ struct TableColumnWidthPersistence: NSViewRepresentable {
     let columnIdentifiers: Set<String>
     let titleIdentifiers: [String: String]
 
-    static let torrentTitleIdentifiers: [String: String] = [
+    static let torrentTitleIdentifiers: [String: String] = localizedTitles([
         "Name": "name", "Название": "name",
         "Progress": "progress", "Прогресс": "progress",
         "Status": "status", "Состояние": "status",
@@ -28,16 +28,27 @@ struct TableColumnWidthPersistence: NSViewRepresentable {
         "Подключено пиров": "connectedPeers",
         "Queue": "queuePosition", "Очередь": "queuePosition",
         "Priority": "priority", "Приоритет": "priority"
-    ]
+    ])
 
-    static let fileTitleIdentifiers: [String: String] = [
+    static let fileTitleIdentifiers: [String: String] = localizedTitles([
         "Name": "files.name", "Название": "files.name",
         "Size": "files.size", "Размер": "files.size",
         "Progress": "files.progress", "Прогресс": "files.progress",
         "Download file": "files.download", "Download": "files.download",
         "Скачивать": "files.download",
         "Priority": "files.priority", "Приоритет": "files.priority"
-    ]
+    ])
+
+    private static func localizedTitles(_ titles: [String: String]) -> [String: String] {
+        var result = titles
+        for code in Bundle.main.localizations {
+            for (key, identifier) in titles {
+                let title = InterfaceStrings.lookup(key, locale: Locale(identifier: code))
+                result[title] = identifier
+            }
+        }
+        return result
+    }
 
     func makeNSView(context: Context) -> TableColumnWidthProbeView {
         TableColumnWidthProbeView(

@@ -12,6 +12,7 @@ enum InspectorTab: String, CaseIterable, Identifiable {
 }
 
 struct TorrentInspectorView: View {
+    @Environment(\.locale) private var interfaceLocale
     let model: TreManaModel
     @Binding var selectedTab: InspectorTab
     @State private var selectedFileNodeIDs: Set<String> = []
@@ -42,7 +43,7 @@ struct TorrentInspectorView: View {
                             .font(.headline.weight(.medium))
                             .lineLimit(1)
                             .help(torrent.name)
-                        Text(torrent.percentDone, format: .percent.precision(.fractionLength(1)))
+                        Text(torrent.percentDone, format: .percent.precision(.fractionLength(1)).locale(interfaceLocale))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     } else {
@@ -89,7 +90,7 @@ struct TorrentInspectorView: View {
                     ContentUnavailableView(
                         "Unable to load torrent details",
                         systemImage: "exclamationmark.triangle",
-                        description: Text(message)
+                        description: Text(verbatim: InterfaceStrings.message(message, locale: interfaceLocale))
                     )
                 } else {
                     VStack(spacing: 12) {
@@ -154,7 +155,7 @@ struct TorrentInspectorView: View {
                 GroupBox("Activity") {
                     VStack(spacing: 7) {
                         InfoLine("Progress", detail.percentDone.map {
-                            $0.formatted(.percent.precision(.fractionLength(1)))
+                            $0.formatted(.percent.precision(.fractionLength(1)).locale(interfaceLocale))
                         } ?? "—")
                         InfoLine("Downloaded", size(detail.downloadedEver))
                         InfoLine("Uploaded", size(detail.uploadedEver))
@@ -162,7 +163,7 @@ struct TorrentInspectorView: View {
                         InfoLine("Download speed", rate(detail.rateDownload))
                         InfoLine("Upload speed", rate(detail.rateUpload))
                         InfoLine("Ratio", detail.uploadRatio.map {
-                            $0.formatted(.number.precision(.fractionLength(2)))
+                            $0.formatted(.number.precision(.fractionLength(2)).locale(interfaceLocale))
                         } ?? "—")
                         InfoLine("ETA", eta(detail.eta))
                         InfoLine("Connected peers", detail.peersConnected.map(String.init) ?? "—")
@@ -291,7 +292,7 @@ struct TorrentInspectorView: View {
                     TableColumn("Progress") { row in
                         HStack(spacing: 7) {
                             ProgressView(value: row.node.progress)
-                            Text(row.node.progress, format: .percent.precision(.fractionLength(1)))
+                            Text(row.node.progress, format: .percent.precision(.fractionLength(1)).locale(interfaceLocale))
                                 .font(.caption.monospacedDigit())
                                 .frame(width: 48, alignment: .trailing)
                         }
@@ -664,14 +665,15 @@ struct TorrentInspectorView: View {
         guard let value, value >= 0 else { return "—" }
         let hours = value / 3600
         let minutes = (value % 3600) / 60
-        if hours > 0 { return "\(hours)h \(minutes)m" }
-        return "\(minutes)m \(value % 60)s"
+        return hours > 0
+            ? InterfaceStrings.duration("%lldh %lldm", hours, minutes, locale: interfaceLocale)
+            : InterfaceStrings.duration("%lldm %llds", minutes, value % 60, locale: interfaceLocale)
     }
 
     private func date(_ timestamp: Int?) -> String {
         guard let timestamp, timestamp > 0 else { return "—" }
         return Date(timeIntervalSince1970: TimeInterval(timestamp))
-            .formatted(date: .abbreviated, time: .shortened)
+            .formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(interfaceLocale))
     }
 
     private func completion(_ completed: Int64, _ total: Int64) -> Double {

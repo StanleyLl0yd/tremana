@@ -96,9 +96,12 @@ jobs:
           bundle_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")"
           [[ "$bundle_build" =~ ^[1-9][0-9]*$ ]] || exit 1
           codesign --verify --strict "$app"
-          for locale in en ru; do
-            test -s "$app/Contents/Resources/$locale.lproj/Localizable.strings"
-            plutil -lint "$app/Contents/Resources/$locale.lproj/Localizable.strings"
+          for source in Sources/TreMana/Resources/*.lproj; do
+            for table in Localizable.strings InfoPlist.strings; do
+              packaged="$app/Contents/Resources/$(basename "$source")/$table"
+              plutil -lint "$packaged"
+              cmp "$source/$table" "$packaged"
+            done
           done
           archs="$(lipo -archs "$app/Contents/MacOS/TreMana")"
           [[ "$archs" == "arm64" ]] || {

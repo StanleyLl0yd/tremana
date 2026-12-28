@@ -40,6 +40,7 @@ enum TorrentColumn: String, CaseIterable, Identifiable {
 }
 
 struct TorrentColumnCell: View {
+    @Environment(\.locale) private var interfaceLocale
     let column: TorrentColumn
     let torrent: TransmissionTorrent
     let swarm: TorrentSwarmCounts?
@@ -148,7 +149,7 @@ struct TorrentColumnCell: View {
         guard let ratio = torrent.uploadRatio, ratio >= 0, ratio.isFinite else {
             return "—"
         }
-        return ratio.formatted(.number.precision(.fractionLength(2)))
+        return ratio.formatted(.number.precision(.fractionLength(2)).locale(interfaceLocale))
     }
 
     private var eta: String {
@@ -156,7 +157,9 @@ struct TorrentColumnCell: View {
         case let seconds where seconds >= 0:
             let h = seconds / 3600
             let m = (seconds % 3600) / 60
-            return h > 0 ? "\(h)h \(m)m" : "\(m)m"
+            return h > 0
+                ? InterfaceStrings.duration("%lldh %lldm", h, m, locale: interfaceLocale)
+                : InterfaceStrings.duration("%lldm", m, locale: interfaceLocale)
         case -1:
             return "—"
         default:
@@ -167,6 +170,6 @@ struct TorrentColumnCell: View {
     private func date(_ time: Int?) -> String {
         guard let time, time > 0 else { return "—" }
         return Date(timeIntervalSince1970: TimeInterval(time))
-            .formatted(date: .numeric, time: .shortened)
+            .formatted(Date.FormatStyle(date: .numeric, time: .shortened).locale(interfaceLocale))
     }
 }
