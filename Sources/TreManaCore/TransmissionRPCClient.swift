@@ -13,9 +13,15 @@ public enum TransmissionRPCError: Error, LocalizedError, Equatable, Sendable {
     case invalidFileSelection
     case lastWantedFile
     case fileSelectionChanged
+    case invalidFilePriority
     case invalidMagnetLink
     case invalidTorrentMetainfo
     case invalidTorrentAddReply
+    case invalidRemotePath
+    case invalidRenameName
+    case remoteStateChanged
+    case invalidRenameReply
+    case remoteMutationUnverified
 
     public var errorDescription: String? {
         switch self {
@@ -43,12 +49,24 @@ public enum TransmissionRPCError: Error, LocalizedError, Equatable, Sendable {
             "At least one file must remain selected for download."
         case .fileSelectionChanged:
             "File selection changed on the server. Refresh and try again."
+        case .invalidFilePriority:
+            "File priority changed or is invalid. Refresh and try again."
         case .invalidMagnetLink:
             "Enter a valid BitTorrent v1 magnet link with an info hash."
         case .invalidTorrentMetainfo:
             "The .torrent file must contain between 1 byte and 16 MiB of data."
         case .invalidTorrentAddReply:
             "Transmission returned success without identifying the added or existing torrent."
+        case .invalidRemotePath:
+            "Enter a canonical absolute path on the Transmission server. Relative paths, traversal and control characters are not allowed."
+        case .invalidRenameName:
+            "Enter a single filename or folder name without slashes, traversal or control characters."
+        case .remoteStateChanged:
+            "The torrent or its server path changed. Reopen this action and confirm the latest details."
+        case .invalidRenameReply:
+            "Transmission did not confirm the renamed torrent path."
+        case .remoteMutationUnverified:
+            "The server operation may have completed, but TreMana could not verify it. Check Transmission before retrying."
         }
     }
 }
@@ -126,7 +144,8 @@ public actor TransmissionRPCClient {
             "rateUpload", "sizeWhenDone", "eta", "errorString",
             "addedDate", "doneDate", "uploadRatio", "uploadedEver",
             "downloadedEver", "totalSize", "leftUntilDone", "peersConnected",
-            "peersSendingToUs", "peersGettingFromUs", "queuePosition"
+            "peersSendingToUs", "peersGettingFromUs", "queuePosition",
+            "fileStats"
         ]
         let response: TorrentList = try await call(
             "torrent-get",
@@ -207,6 +226,116 @@ public actor TransmissionRPCClient {
                 field: .array([.integer(fileIndex)])
             ]
         )
+    }
+
+    public func setFilePriority(torrentID: Int, fileIndex: Int, priority: Int) async throws {
+        guard torrentID > 0 else {
+            throw TransmissionRPCError.invalidTorrentSelection
+        }
+        guard fileIndex >= 0, (-1...1).contains(priority) else {
+            throw TransmissionRPCError.invalidFilePriority
+        }
+        let field: String
+        switch priority {
+        case -1: field = "priority-low"
+        case 1: field = "priority-high"
+        default: field = "priority-normal"
+        }
+        let _: RPCReply<EmptyRPCArguments> = try await send(
+            "torrent-set",
+            arguments: [
+                "ids": .array([.integer(torrentID)]),
+                field: .array([.integer(fileIndex)])
+            ]
+        )
+    }
+
+    public func setFilesPriority(
+        torrentID: Int, fileIndices: [Int], priority: Int
+    ) async throws {
+        guard torrentID > 0 else {
+            throw TransmissionRPCError.invalidTorrentSelection
+        }
+        guard !fileIndices.isEmpty,
+              Set(fileIndices).count == fileIndices.count,
+              fileIndices.allSatisfy({ $0 >= 0 }),
+              (-1...1).contains(priority) else {
+            throw TransmissionRPCError.invalidFilePriority
+        }
+        let field = priority == -1 ? "priority-low"
+            : priority == 1 ? "priority-high" : "priority-normal"
+        let _: RPCReply<EmptyRPCArguments> = try await send(
+            "torrent-set",
+            arguments: [
+                "ids": .array([.integer(torrentID)]),
+                field: .array(fileIndices.sorted().map { .integer($0) })
+            ]
+        )
+    }
+
+    public func setQueueFileSelection(
+        torrentID: Int, wanted: [Int], unwanted: [Int]
+    ) async throws {
+        guard torrentID > 0 else {
+            throw TransmissionRPCError.invalidTorrentSelection
+        }
+        let wantedSet = Set(wanted)
+        let unwantedSet = Set(unwanted)
+        guard !wanted.isEmpty,
+              wantedSet.count == wanted.count,
+              unwantedSet.count == unwanted.count,
+              wanted.allSatisfy({ $0 >= 0 }),
+              unwanted.allSatisfy({ $0 >= 0 }),
+              wantedSet.isDisjoint(with: unwantedSet) else {
+            throw TransmissionRPCError.invalidFileSelection
+        }
+
+        var arguments: [String: RPCValue] = [
+            "ids": .array([.integer(torrentID)]),
+            "files-wanted": .array(wanted.map { .integer($0) })
+        ]
+        // RPC 16 interprets an empty file index array as ALL FILES.
+        if !unwanted.isEmpty {
+            arguments["files-unwanted"] = .array(unwanted.map { .integer($0) })
+        }
+        let _: RPCReply<EmptyRPCArguments> = try await send(
+            "torrent-set", arguments: arguments
+        )
+    }
+
+    public func moveTorrent(torrentID: Int, destination: String) async throws {
+        guard torrentID > 0 else {
+            throw TransmissionRPCError.invalidTorrentSelection
+        }
+        let path = try RemoteTorrentPath.destination(destination)
+        // This is a server-side move, never a local Finder operation.
+        let _: RPCReply<EmptyRPCArguments> = try await send(
+            "torrent-set-location",
+            arguments: [
+                "ids": .array([.integer(torrentID)]),
+                "location": .string(path),
+                "move": .boolean(true)
+            ]
+        )
+    }
+
+    public func renameTorrentPath(torrentID: Int, path: String, name: String) async throws {
+        guard torrentID > 0 else {
+            throw TransmissionRPCError.invalidTorrentSelection
+        }
+        let existingPath = try RemoteTorrentPath.relative(path)
+        let newName = try RemoteTorrentPath.name(name)
+        let result: RenamePathArguments = try await call(
+            "torrent-rename-path",
+            arguments: [
+                "ids": .array([.integer(torrentID)]),
+                "path": .string(existingPath),
+                "name": .string(newName)
+            ]
+        )
+        guard result.id == torrentID, !result.path.isEmpty, !result.name.isEmpty else {
+            throw TransmissionRPCError.invalidRenameReply
+        }
     }
 
     public func magnetLink(id: Int) async throws -> String? {
@@ -369,4 +498,10 @@ private struct TorrentMagnetList: Decodable {
 private struct TorrentMagnetItem: Decodable {
     let id: Int
     let magnetLink: String?
+}
+
+private struct RenamePathArguments: Decodable {
+    let id: Int
+    let path: String
+    let name: String
 }

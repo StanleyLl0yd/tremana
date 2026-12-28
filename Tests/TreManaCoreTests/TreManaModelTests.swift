@@ -49,13 +49,46 @@ struct TreManaModelTests {
         #expect(relaunched.rpcURL == first.rpcURL)
         #expect(relaunched.username == "transmission")
         #expect(relaunched.rememberPassword)
-        #expect(relaunched.savedPasswordAvailable)
+        // Password availability remains unknown until an explicit Connect.
+        #expect(relaunched.hasMatchingSavedProfile)
+        #expect(!relaunched.savedPasswordAvailable)
         #expect(relaunched.password.isEmpty)
 
         await relaunched.connect()
         #expect(relaunched.isConnected)
+        #expect(relaunched.savedPasswordAvailable)
         #expect(capture.connection?.credentials?.password == "secret-value")
         #expect(try await profiles.list().count == 1)
+    }
+
+    @Test @MainActor func selectingProfileDoesNotReadKeychainBeforeExplicitConnect() async throws {
+        let suiteName = "TreMana.DeferredKeychain.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let passwords = MemoryPasswords()
+        let store = UserDefaultsProfileStore(suiteName: suiteName, passwords: passwords)
+        let profile = fixtureProfile()
+        try await store.save(profile, password: .replace("secret"))
+        #expect(await passwords.readCallCount() == 0)
+
+        let remote = ControlledRPC(hold: .none, torrents: [])
+        let model = TreManaModel(makeClient: { _ in remote }, profileStore: store)
+        await store.setPreferredProfileID(profile.id)
+        await model.reloadProfiles()
+        #expect(model.selectedProfileID == profile.id)
+        #expect(model.hasMatchingSavedProfile)
+        #expect(model.rememberPassword)
+        #expect(!model.savedPasswordAvailable)
+        #expect(model.password.isEmpty)
+        #expect(await passwords.readCallCount() == 0)
+
+        await model.chooseProfile(profile.id)
+        #expect(await passwords.readCallCount() == 0)
+        await model.connect()
+        #expect(model.isConnected)
+        #expect(model.savedPasswordAvailable)
+        #expect(await passwords.readCallCount() >= 1)
     }
 
     @Test @MainActor func noOptInNeverStoresCredentials() async throws {
@@ -370,6 +403,108 @@ struct TreManaModelTests {
         #expect(model.selectedTorrentIDs.isEmpty)
     }
 
+    @Test @MainActor func filePriorityConfirmsServerAndRejectsStaleValue() async {
+        let remote = ControlledRPC(
+            hold: .none, torrents: [fixtureTorrent(1)], wantedStates: [true, true]
+        )
+        let model = TreManaModel(makeClient: { _ in remote })
+        model.rpcURL = "https://router.example/transmission/rpc"
+        await model.connect()
+        model.selectedTorrentIDs = [1]
+        await model.loadSelectedTorrentDetails()
+
+        await model.setFilePriority(
+            torrentID: 1, fileIndex: 1, priority: 1, expectedPriority: 0
+        )
+        #expect(await remote.filePriorityCalls().count == 1)
+        #expect(model.selectedTorrentDetail?.fileStats?[1].priority == 1)
+        #expect(model.noticeMessage == "File priority updated")
+
+        await remote.replacePriorityStates([0, -1])
+        await model.setFilePriority(
+            torrentID: 1, fileIndex: 1, priority: 0, expectedPriority: 1
+        )
+        #expect(await remote.filePriorityCalls().count == 1)
+        #expect(model.selectedTorrentDetail?.fileStats?[1].priority == -1)
+        #expect(model.errorMessage == TransmissionRPCError.invalidFilePriority.localizedDescription)
+
+        await model.setFilePriority(
+            torrentID: 1, fileIndex: 1, priority: 5, expectedPriority: -1
+        )
+        #expect(await remote.filePriorityCalls().count == 1)
+    }
+
+    @Test @MainActor func batchFileActionsApplyToSelectionAndVerifyServer() async {
+        let remote = ControlledRPC(
+            hold: .none, torrents: [fixtureTorrent(1)],
+            wantedStates: [true, true, true]
+        )
+        let model = TreManaModel(makeClient: { _ in remote })
+        model.rpcURL = "https://router.example/transmission/rpc"
+        await model.connect()
+        model.selectedTorrentIDs = [1]
+        await model.loadSelectedTorrentDetails()
+
+        await model.applyFileBatch(
+            torrentID: 1, indices: [2, 1], action: .download(false)
+        )
+        #expect(model.selectedTorrentDetail?.fileStats?.map(\.wanted) == [true, false, false])
+        #expect(await remote.fileSelectionCalls().count == 2)
+        #expect(model.noticeMessage == "File selection updated")
+
+        await model.applyFileBatch(
+            torrentID: 1, indices: [2, 0], action: .priority(1)
+        )
+        #expect(model.selectedTorrentDetail?.fileStats?.map(\.priority) == [1, 0, 1])
+        #expect(await remote.filePriorityCalls().count == 2)
+        #expect(model.noticeMessage == "File priority updated")
+    }
+
+    @Test @MainActor func batchCannotDeselectLastFileOrUseInvalidIndices() async {
+        let remote = ControlledRPC(
+            hold: .none, torrents: [fixtureTorrent(1)],
+            wantedStates: [true, true]
+        )
+        let model = TreManaModel(makeClient: { _ in remote })
+        model.rpcURL = "https://router.example/transmission/rpc"
+        await model.connect()
+        model.selectedTorrentIDs = [1]
+        await model.loadSelectedTorrentDetails()
+
+        await model.applyFileBatch(
+            torrentID: 1, indices: [0, 1], action: .download(false)
+        )
+        #expect(model.errorMessage == TransmissionRPCError.lastWantedFile.localizedDescription)
+        #expect(await remote.fileSelectionCalls().isEmpty)
+
+        for ids in [[Int](), [-1], [0, 0], [5]] {
+            await model.applyFileBatch(
+                torrentID: 1, indices: ids, action: .priority(1)
+            )
+        }
+        #expect(await remote.filePriorityCalls().isEmpty)
+        #expect(model.selectedTorrentDetail?.fileStats?.map(\.wanted) == [true, true])
+    }
+
+    @Test @MainActor func batchRejectsExternalPriorityDriftWithoutMutation() async {
+        let remote = ControlledRPC(
+            hold: .none, torrents: [fixtureTorrent(1)],
+            wantedStates: [true, true, true]
+        )
+        let model = TreManaModel(makeClient: { _ in remote })
+        model.rpcURL = "https://router.example/transmission/rpc"
+        await model.connect()
+        model.selectedTorrentIDs = [1]
+        await model.loadSelectedTorrentDetails()
+        await remote.replacePriorityStates([1, 0, 0])
+
+        await model.applyFileBatch(
+            torrentID: 1, indices: [0, 2], action: .priority(-1)
+        )
+        #expect(await remote.filePriorityCalls().isEmpty)
+        #expect(model.errorMessage == TransmissionRPCError.fileSelectionChanged.localizedDescription)
+    }
+
     @Test @MainActor func fileWantedToggleConfirmsServerAndPreservesLastFile() async {
         let remote = ControlledRPC(
             hold: .none, torrents: [fixtureTorrent(1)], wantedStates: [true, true]
@@ -492,6 +627,34 @@ struct TreManaModelTests {
         #expect(!model.isBusy)
     }
 
+    @Test @MainActor func fileSelectionVerificationKeepsInspectorSnapshotVisible() async {
+        let remote = ControlledRPC(
+            hold: .postMutationDetail, torrents: [fixtureTorrent(1)],
+            wantedStates: [true, true]
+        )
+        let model = TreManaModel(makeClient: { _ in remote })
+        model.rpcURL = "https://router.example/transmission/rpc"
+        await model.connect()
+        model.selectedTorrentIDs = [1]
+        await model.loadSelectedTorrentDetails()
+
+        let mutation = Task {
+            await model.setFileWanted(
+                torrentID: 1, fileIndex: 1, wanted: false, expectedWanted: true
+            )
+        }
+        await remote.waitForHeldCall()
+        #expect(model.selectedTorrentDetail?.id == 1)
+        #expect(model.selectedTorrentDetail?.fileStats?[1].wanted == true)
+        #expect(model.detailErrorMessage == nil)
+
+        await remote.resumeHeldCall()
+        await mutation.value
+        #expect(model.selectedTorrentDetail?.fileStats?[1].wanted == false)
+        #expect(model.detailErrorMessage == nil)
+        #expect(model.noticeMessage == "File selection updated")
+    }
+
     @Test @MainActor func failedFileRPCDoesNotOptimisticallyChangeCheckbox() async {
         let remote = ControlledRPC(
             hold: .none, torrents: [fixtureTorrent(1)],
@@ -510,6 +673,133 @@ struct TreManaModelTests {
         #expect(model.selectedTorrentDetail?.fileStats?[1].wanted == true)
         #expect(model.errorMessage == TransmissionRPCError.serverError("read only").localizedDescription)
         #expect(!model.isBusy)
+    }
+
+
+    @Test @MainActor func remoteMoveRejectsChangedServerLocation() async throws {
+        let remote = ControlledRPC(hold: .none, torrents: [fixtureTorrent(1)])
+        let model = TreManaModel(makeClient: { _ in remote })
+        model.rpcURL = "https://router.example/transmission/rpc"
+        await model.connect()
+        let snapshot = try #require(await model.remoteActionDetail(for: 1))
+        await remote.updateRemoteDownloadDir("/mnt/changed-by-other-client")
+
+        let success = await model.moveTorrent(
+            to: "/mnt/new-location", expected: snapshot
+        )
+        #expect(!success)
+        #expect(await remote.remoteMoveCalls().isEmpty)
+        #expect(model.errorMessage == TransmissionRPCError.remoteStateChanged.localizedDescription)
+    }
+
+    @Test @MainActor func moveConfirmsOneTorrentAndRefreshesRemoteLocation() async throws {
+        let remote = ControlledRPC(hold: .none, torrents: [fixtureTorrent(1)])
+        let model = TreManaModel(makeClient: { _ in remote })
+        model.rpcURL = "https://router.example/transmission/rpc"
+        await model.connect()
+        model.selectedTorrentIDs = [1]
+        let snapshot = try #require(await model.remoteActionDetail(for: 1))
+
+        let success = await model.moveTorrent(
+            to: "/mnt/archive", expected: snapshot
+        )
+        #expect(success)
+        let calls = await remote.remoteMoveCalls()
+        #expect(calls.count == 1)
+        #expect(calls.first?.torrentID == 1)
+        #expect(calls.first?.destination == "/mnt/archive")
+        #expect(model.selectedTorrentDetail?.downloadDir == "/mnt/archive")
+        #expect(model.noticeMessage == "Server move confirmed")
+    }
+
+    @Test @MainActor func remoteRenameIsBoundToExistingFileMetadata() async throws {
+        let remote = ControlledRPC(
+            hold: .none, torrents: [fixtureTorrent(1)], wantedStates: [true, true]
+        )
+        let model = TreManaModel(makeClient: { _ in remote })
+        model.rpcURL = "https://router.example/transmission/rpc"
+        await model.connect()
+        model.selectedTorrentIDs = [1]
+        let snapshot = try #require(await model.remoteActionDetail(for: 1))
+
+        let invalid = await model.renameTorrentPath(
+            "not-in-torrent", to: "unrelated", expected: snapshot
+        )
+        #expect(!invalid)
+        #expect(await remote.remoteRenameCalls().isEmpty)
+
+        let success = await model.renameTorrentPath(
+            "file_0", to: "renamed_file", expected: snapshot
+        )
+        #expect(success)
+        let calls = await remote.remoteRenameCalls()
+        #expect(calls.count == 1)
+        #expect(calls.first?.torrentID == 1)
+        #expect(calls.first?.path == "file_0")
+        #expect(calls.first?.name == "renamed_file")
+        #expect(model.selectedTorrentDetail?.files?[0].name == "renamed_file")
+        #expect(model.noticeMessage == "Server path rename confirmed")
+    }
+
+    @Test @MainActor func remoteRenameRefusesStaleFileList() async throws {
+        let remote = ControlledRPC(
+            hold: .none, torrents: [fixtureTorrent(1)], wantedStates: [true, true]
+        )
+        let model = TreManaModel(makeClient: { _ in remote })
+        model.rpcURL = "https://router.example/transmission/rpc"
+        await model.connect()
+        let snapshot = try #require(await model.remoteActionDetail(for: 1))
+        await remote.renameTestFiles()
+
+        let success = await model.renameTorrentPath(
+            "file_0", to: "new_name", expected: snapshot
+        )
+        #expect(!success)
+        #expect(await remote.remoteRenameCalls().isEmpty)
+        #expect(model.errorMessage == TransmissionRPCError.remoteStateChanged.localizedDescription)
+    }
+
+
+
+    @Test @MainActor func moveVerificationFailureWarnsOperationMayHaveApplied() async throws {
+        let remote = ControlledRPC(
+            hold: .none, torrents: [fixtureTorrent(1)],
+            failPostMoveDetail: true
+        )
+        let model = TreManaModel(makeClient: { _ in remote })
+        model.rpcURL = "https://router.example/transmission/rpc"
+        await model.connect()
+        let snapshot = try #require(await model.remoteActionDetail(for: 1))
+
+        let success = await model.moveTorrent(to: "/mnt/other", expected: snapshot)
+        #expect(!success)
+        #expect(await remote.remoteMoveCalls().count == 1)
+        #expect(model.errorMessage ==
+                TransmissionRPCError.remoteMutationUnverified.localizedDescription)
+    }
+
+    @Test @MainActor func disconnectDuringRemoteMoveDoesNotRestoreOldUI() async throws {
+        let remote = ControlledRPC(hold: .remoteMove, torrents: [fixtureTorrent(1)])
+        let model = TreManaModel(makeClient: { _ in remote })
+        model.rpcURL = "https://router.example/transmission/rpc"
+        await model.connect()
+        let snapshot = try #require(await model.remoteActionDetail(for: 1))
+
+        let task = Task {
+            await model.moveTorrent(to: "/mnt/other", expected: snapshot)
+        }
+        await remote.waitForHeldCall()
+        model.disconnect()
+        await remote.resumeHeldCall()
+        let success = await task.value
+
+        #expect(!success)
+        #expect(!model.isConnected)
+        #expect(model.selectedTorrentDetail == nil)
+        #expect(model.noticeMessage == nil)
+        #expect(model.errorMessage == nil)
+        #expect(!model.isBusy)
+        #expect(await remote.remoteMoveCalls().count == 1)
     }
 
     @Test @MainActor func staleNetworkErrorDoesNotAppearAfterDisconnect() async {
@@ -543,19 +833,31 @@ private actor ControlledRPC: TransmissionRPCProviding {
         case refresh
         case action
         case fileAction
+        case postMutationDetail
+        case remoteMove
         case detail
     }
 
     let hold: Hold
     let contents: [TransmissionTorrent]
     private var wantedStates: [Bool]?
+    private var priorityStates: [Int]?
+    private var changedPriorities: [(torrentID: Int, fileIndex: Int, priority: Int)] = []
     private var fileNamePrefix = "file_"
+    private var fileNameOverrides: [Int: String] = [:]
+    private var fileMutationCompleted = false
+    private var postMutationDetailWasHeld = false
+    private var remoteDownloadDir = "/mnt/downloads"
+    private var moves: [(torrentID: Int, destination: String)] = []
+    private var renames: [(torrentID: Int, path: String, name: String)] = []
     private let rejectFileChanges: Bool
+    private let failPostMoveDetail: Bool
     private var changedFiles: [(torrentID: Int, fileIndex: Int, wanted: Bool)] = []
     private var torrentCalls = 0
     private var recordedActions: [(method: String, ids: [Int])] = []
     private var actionContinuation: CheckedContinuation<Void, Error>?
     private var fileActionContinuation: CheckedContinuation<Void, Error>?
+    private var remoteMoveContinuation: CheckedContinuation<Void, Error>?
     private var detailContinuation: CheckedContinuation<TransmissionTorrentDetail?, Never>?
     private var sessionContinuation: CheckedContinuation<TransmissionSession, Error>?
     private var torrentContinuation: CheckedContinuation<[TransmissionTorrent], Error>?
@@ -565,12 +867,15 @@ private actor ControlledRPC: TransmissionRPCProviding {
         hold: Hold,
         torrents: [TransmissionTorrent],
         wantedStates: [Bool]? = nil,
-        rejectFileChanges: Bool = false
+        rejectFileChanges: Bool = false,
+        failPostMoveDetail: Bool = false
     ) {
         self.hold = hold
         self.contents = torrents
         self.wantedStates = wantedStates
+        self.priorityStates = wantedStates.map { Array(repeating: 0, count: $0.count) }
         self.rejectFileChanges = rejectFileChanges
+        self.failPostMoveDetail = failPostMoveDetail
     }
 
     func setFileWanted(torrentID: Int, fileIndex: Int, wanted: Bool) async throws {
@@ -590,6 +895,67 @@ private actor ControlledRPC: TransmissionRPCProviding {
         }
         states[fileIndex] = wanted
         wantedStates = states
+        fileMutationCompleted = true
+    }
+
+    func setFilePriority(torrentID: Int, fileIndex: Int, priority: Int) async throws {
+        changedPriorities.append((torrentID, fileIndex, priority))
+        if rejectFileChanges {
+            throw TransmissionRPCError.serverError("read only")
+        }
+        guard var states = priorityStates, states.indices.contains(fileIndex) else {
+            throw TransmissionRPCError.invalidFilePriority
+        }
+        states[fileIndex] = priority
+        priorityStates = states
+        fileMutationCompleted = true
+    }
+
+    func setFilesPriority(
+        torrentID: Int, fileIndices: [Int], priority: Int
+    ) async throws {
+        guard !rejectFileChanges,
+              var states = priorityStates,
+              !fileIndices.isEmpty,
+              fileIndices.allSatisfy({ states.indices.contains($0) }) else {
+            throw TransmissionRPCError.invalidFilePriority
+        }
+        for index in fileIndices {
+            states[index] = priority
+            changedPriorities.append((torrentID, index, priority))
+        }
+        priorityStates = states
+        fileMutationCompleted = true
+    }
+
+    func setQueueFileSelection(
+        torrentID: Int, wanted: [Int], unwanted: [Int]
+    ) async throws {
+        guard !rejectFileChanges,
+              var states = wantedStates,
+              !wanted.isEmpty,
+              wanted.allSatisfy({ states.indices.contains($0) }),
+              unwanted.allSatisfy({ states.indices.contains($0) }) else {
+            throw TransmissionRPCError.invalidFileSelection
+        }
+        for index in wanted {
+            if !states[index] { changedFiles.append((torrentID, index, true)) }
+            states[index] = true
+        }
+        for index in unwanted {
+            if states[index] { changedFiles.append((torrentID, index, false)) }
+            states[index] = false
+        }
+        wantedStates = states
+        fileMutationCompleted = true
+    }
+
+    func filePriorityCalls() -> [(torrentID: Int, fileIndex: Int, priority: Int)] {
+        changedPriorities
+    }
+
+    func replacePriorityStates(_ states: [Int]) {
+        priorityStates = states
     }
 
     func fileSelectionCalls() -> [(torrentID: Int, fileIndex: Int, wanted: Bool)] {
@@ -604,6 +970,35 @@ private actor ControlledRPC: TransmissionRPCProviding {
         fileNamePrefix = "different_"
     }
 
+    func updateRemoteDownloadDir(_ path: String) {
+        remoteDownloadDir = path
+    }
+
+    func remoteMoveCalls() -> [(torrentID: Int, destination: String)] { moves }
+    func remoteRenameCalls() -> [(torrentID: Int, path: String, name: String)] { renames }
+
+    func moveTorrent(torrentID: Int, destination: String) async throws {
+        moves.append((torrentID, destination))
+        if hold == .remoteMove {
+            try await withCheckedThrowingContinuation { continuation in
+                remoteMoveContinuation = continuation
+                startedContinuation?.resume()
+                startedContinuation = nil
+            }
+        }
+        remoteDownloadDir = destination
+    }
+
+    func renameTorrentPath(torrentID: Int, path: String, name: String) async throws {
+        renames.append((torrentID, path, name))
+        guard let count = wantedStates?.count else { return }
+        for index in 0..<count {
+            if (fileNameOverrides[index] ?? "\(fileNamePrefix)\(index)") == path {
+                fileNameOverrides[index] = name
+            }
+        }
+    }
+
     func addTorrent(
         _ source: TorrentAddSource,
         startImmediately: Bool
@@ -615,6 +1010,17 @@ private actor ControlledRPC: TransmissionRPCProviding {
     }
 
     func torrentDetails(id: Int) async throws -> TransmissionTorrentDetail? {
+        if hold == .postMutationDetail && fileMutationCompleted && !postMutationDetailWasHeld {
+            postMutationDetailWasHeld = true
+            return await withCheckedContinuation { continuation in
+                detailContinuation = continuation
+                startedContinuation?.resume()
+                startedContinuation = nil
+            }
+        }
+        if failPostMoveDetail && !moves.isEmpty {
+            throw TransmissionRPCError.unexpectedStatus(503)
+        }
         if hold == .detail && id == 1 {
             return await withCheckedContinuation { continuation in
                 detailContinuation = continuation
@@ -628,13 +1034,20 @@ private actor ControlledRPC: TransmissionRPCProviding {
     private func detailFixture(_ id: Int) throws -> TransmissionTorrentDetail {
         if let wantedStates {
             let files: [[String: Any]] = wantedStates.indices.map { index in
-                ["name": "\(fileNamePrefix)\(index)", "length": 1, "bytesCompleted": 0]
+                ["name": fileNameOverrides[index] ?? "\(fileNamePrefix)\(index)",
+                 "length": 1, "bytesCompleted": 0]
             }
-            let stats: [[String: Any]] = wantedStates.map { wanted in
-                ["wanted": wanted, "priority": 0, "bytesCompleted": 0]
+            let stats: [[String: Any]] = wantedStates.enumerated().map { index, wanted in
+                [
+                    "wanted": wanted,
+                    "priority": priorityStates?[index] ?? 0,
+                    "bytesCompleted": 0
+                ]
             }
             let payload: [String: Any] = [
                 "id": id, "name": "Torrent \(id)", "status": 4,
+                "hashString": String(format: "%040x", id),
+                "downloadDir": remoteDownloadDir,
                 "files": files, "fileStats": stats
             ]
             return try JSONDecoder().decode(
@@ -642,9 +1055,14 @@ private actor ControlledRPC: TransmissionRPCProviding {
                 from: JSONSerialization.data(withJSONObject: payload)
             )
         }
+        let payload: [String: Any] = [
+            "id": id, "name": "Torrent \(id)", "status": 4,
+            "hashString": String(format: "%040x", id),
+            "downloadDir": remoteDownloadDir
+        ]
         return try JSONDecoder().decode(
             TransmissionTorrentDetail.self,
-            from: Data("{\"id\":\(id),\"name\":\"Torrent \(id)\",\"status\":4}".utf8)
+            from: JSONSerialization.data(withJSONObject: payload)
         )
     }
 
@@ -693,7 +1111,7 @@ private actor ControlledRPC: TransmissionRPCProviding {
     func waitForHeldCall() async {
         guard sessionContinuation == nil, torrentContinuation == nil,
               actionContinuation == nil, fileActionContinuation == nil,
-              detailContinuation == nil else {
+              remoteMoveContinuation == nil, detailContinuation == nil else {
             return
         }
         await withCheckedContinuation { continuation in
@@ -712,6 +1130,8 @@ private actor ControlledRPC: TransmissionRPCProviding {
         actionContinuation = nil
         fileActionContinuation?.resume()
         fileActionContinuation = nil
+        remoteMoveContinuation?.resume()
+        remoteMoveContinuation = nil
         detailContinuation?.resume(returning: try? detailFixture(1))
         detailContinuation = nil
     }
@@ -725,6 +1145,8 @@ private actor ControlledRPC: TransmissionRPCProviding {
         actionContinuation = nil
         fileActionContinuation?.resume(throwing: TransmissionRPCError.unauthorized)
         fileActionContinuation = nil
+        remoteMoveContinuation?.resume(throwing: TransmissionRPCError.unauthorized)
+        remoteMoveContinuation = nil
         detailContinuation?.resume(returning: nil)
         detailContinuation = nil
     }

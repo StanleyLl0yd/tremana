@@ -7,6 +7,13 @@ public protocol TransmissionRPCProviding: Sendable {
     func torrentSwarm() async throws -> [Int: TorrentSwarmCounts]
     func torrentDetails(id: Int) async throws -> TransmissionTorrentDetail?
     func setFileWanted(torrentID: Int, fileIndex: Int, wanted: Bool) async throws
+    func setFilePriority(torrentID: Int, fileIndex: Int, priority: Int) async throws
+    func setFilesPriority(torrentID: Int, fileIndices: [Int], priority: Int) async throws
+    func setQueueFileSelection(
+        torrentID: Int, wanted: [Int], unwanted: [Int]
+    ) async throws
+    func moveTorrent(torrentID: Int, destination: String) async throws
+    func renameTorrentPath(torrentID: Int, path: String, name: String) async throws
     func perform(_ action: TorrentAction, ids: [Int]) async throws
     func removeTorrents(ids: [Int], deleteLocalData: Bool) async throws
     func magnetLink(id: Int) async throws -> String?
@@ -16,6 +23,30 @@ public protocol TransmissionRPCProviding: Sendable {
 extension TransmissionRPCProviding {
     public func setFileWanted(torrentID: Int, fileIndex: Int, wanted: Bool) async throws {
         throw TransmissionRPCError.invalidFileSelection
+    }
+
+    public func setFilePriority(torrentID: Int, fileIndex: Int, priority: Int) async throws {
+        throw TransmissionRPCError.invalidFilePriority
+    }
+
+    public func setFilesPriority(
+        torrentID: Int, fileIndices: [Int], priority: Int
+    ) async throws {
+        throw TransmissionRPCError.invalidFilePriority
+    }
+
+    public func setQueueFileSelection(
+        torrentID: Int, wanted: [Int], unwanted: [Int]
+    ) async throws {
+        throw TransmissionRPCError.invalidFileSelection
+    }
+
+    public func moveTorrent(torrentID: Int, destination: String) async throws {
+        throw TransmissionRPCError.invalidRemotePath
+    }
+
+    public func renameTorrentPath(torrentID: Int, path: String, name: String) async throws {
+        throw TransmissionRPCError.invalidRenameName
     }
 
     public func torrentSwarm() async throws -> [Int: TorrentSwarmCounts] { [:] }
@@ -30,6 +61,14 @@ extension TransmissionRPCProviding {
 }
 
 extension TransmissionRPCClient: TransmissionRPCProviding {}
+
+
+/// Explicit, bounded batch operation for one selected torrent.
+/// Never translates file selection into a priority change or vice versa.
+public enum FileBatchAction: Sendable, Equatable {
+    case download(Bool)
+    case priority(Int)
+}
 
 @MainActor
 @Observable
@@ -59,6 +98,8 @@ public final class TreManaModel {
     public private(set) var selectedTorrentDetail: TransmissionTorrentDetail?
     public private(set) var detailErrorMessage: String?
     public private(set) var isLoadingDetail = false
+    public private(set) var strictQueueTorrentIDs: Set<Int> = []
+    public private(set) var strictQueuePendingIDs: Set<Int> = []
 
     @ObservationIgnored
     private let makeClient: @MainActor (TransmissionConnection) -> any TransmissionRPCProviding
@@ -84,26 +125,37 @@ public final class TreManaModel {
     @ObservationIgnored
     private let profileStore: any ConnectionProfileStoring
 
+    @ObservationIgnored
+    private let strictQueueController: StrictFileQueueController
+
     public var isConnected: Bool { server != nil && client != nil }
 
-    public var canReuseSavedPassword: Bool {
-        guard savedPasswordAvailable,
-              let saved = savedProfiles.first(where: { $0.id == selectedProfileID }) else {
+    // A profile can be matched using nonsecret metadata without opening Keychain.
+    public var hasMatchingSavedProfile: Bool {
+        guard let saved = savedProfiles.first(where: { $0.id == selectedProfileID }) else {
             return false
         }
         return saved.rpcURL == rpcURL
             && saved.username == username
             && saved.allowsInsecureHTTP == allowsInsecureHTTP
+            && !username.isEmpty
+    }
+
+    // A saved credential is confirmed only by an explicit Keychain read/write.
+    public var canReuseSavedPassword: Bool {
+        savedPasswordAvailable && hasMatchingSavedProfile
     }
 
     public init(
         makeClient: @escaping @MainActor (TransmissionConnection) -> any TransmissionRPCProviding = {
             TransmissionRPCClient(connection: $0)
         },
-        profileStore: any ConnectionProfileStoring = UserDefaultsProfileStore()
+        profileStore: any ConnectionProfileStoring = UserDefaultsProfileStore(),
+        strictQueueDefaults: UserDefaults = .standard
     ) {
         self.makeClient = makeClient
         self.profileStore = profileStore
+        self.strictQueueController = StrictFileQueueController(defaults: strictQueueDefaults)
     }
 
     public func reloadProfiles() async {
@@ -150,17 +202,11 @@ public final class TreManaModel {
         rpcURL = profile.rpcURL
         username = profile.username
         allowsInsecureHTTP = profile.allowsInsecureHTTP
-        do {
-            let stored = try await profileStore.password(for: id)
-            guard profileSelectionGeneration == generation else { return }
-            // Never populate the text field with secrets retrieved from Keychain.
-            rememberPassword = true
-            savedPasswordAvailable = stored != nil
-            await profileStore.setPreferredProfileID(id)
-        } catch {
-            guard profileSelectionGeneration == generation else { return }
-            profileErrorMessage = error.localizedDescription
-        }
+        // Do not read protected Keychain data while rendering connection UI.
+        // The secret is retrieved on explicit Connect only, for a matching endpoint.
+        rememberPassword = true
+        guard profileSelectionGeneration == generation else { return }
+        await profileStore.setPreferredProfileID(id)
     }
 
     public func deleteSelectedProfile() async {
@@ -218,8 +264,10 @@ public final class TreManaModel {
             if effectivePassword.isEmpty,
                sameEndpoint, shouldRemember, let chosenProfileID,
                !requestedUsername.isEmpty {
-                effectivePassword = try await profileStore.password(for: chosenProfileID) ?? ""
+                let storedPassword = try await profileStore.password(for: chosenProfileID)
                 guard connectionGeneration == generation else { return }
+                effectivePassword = storedPassword ?? ""
+                savedPasswordAvailable = storedPassword != nil
             }
 
             let credentials: RPCBasicCredentials? = requestedUsername.isEmpty
@@ -249,6 +297,8 @@ public final class TreManaModel {
             selectedTorrentIDs = []
             noticeMessage = nil
             password = ""
+            strictQueueTorrentIDs = strictQueueController.enabledTorrentIDs(endpoint: requestedURL)
+            strictQueuePendingIDs = strictQueueController.pendingTorrentIDs(endpoint: requestedURL)
 
             guard shouldRemember else { return }
             // Never reuse an existing profile's credential on a changed endpoint.
@@ -368,6 +418,10 @@ public final class TreManaModel {
         expectedWanted: Bool
     ) async {
         guard let client, !isBusy else { return }
+        guard !strictQueueTorrentIDs.contains(torrentID) else {
+            errorMessage = TransmissionRPCError.fileSelectionChanged.localizedDescription
+            return
+        }
         guard torrentID > 0,
               selectedTorrentIDs == Set([torrentID]),
               torrents.contains(where: { $0.id == torrentID }),
@@ -404,6 +458,9 @@ public final class TreManaModel {
             guard connectionGeneration == ticket,
                   selectedTorrentIDs == Set([torrentID]) else { return }
             guard let current,
+                  let displayedHash = displayed.hashString,
+                  !displayedHash.isEmpty,
+                  current.hashString == displayedHash,
                   let files = current.files,
                   let stats = current.fileStats,
                   files.count == stats.count,
@@ -428,7 +485,7 @@ public final class TreManaModel {
                   selectedTorrentIDs == Set([torrentID]) else { return }
 
             // RPC success alone is not enough to claim the UI has changed.
-            selectedTorrentDetail = nil
+            // Keep the current inspector snapshot visible during verification.
             let refreshed = try await client.torrentDetails(id: torrentID)
             guard connectionGeneration == ticket,
                   selectedTorrentIDs == Set([torrentID]) else { return }
@@ -450,6 +507,275 @@ public final class TreManaModel {
             if selectedTorrentDetail == nil {
                 detailErrorMessage = error.localizedDescription
             }
+        }
+    }
+
+    public func setFilePriority(
+        torrentID: Int,
+        fileIndex: Int,
+        priority: Int,
+        expectedPriority: Int
+    ) async {
+        guard let client, !isBusy else { return }
+        guard (-1...1).contains(priority),
+              (-1...1).contains(expectedPriority),
+              priority != expectedPriority,
+              torrentID > 0,
+              selectedTorrentIDs == Set([torrentID]),
+              torrents.contains(where: { $0.id == torrentID }),
+              let displayed = selectedTorrentDetail,
+              displayed.id == torrentID,
+              let displayedFiles = displayed.files,
+              let displayedStats = displayed.fileStats,
+              displayedFiles.count == displayedStats.count,
+              displayedFiles.indices.contains(fileIndex),
+              displayedStats[fileIndex].priority == expectedPriority else {
+            errorMessage = TransmissionRPCError.invalidFilePriority.localizedDescription
+            return
+        }
+
+        mutationGeneration &+= 1
+        detailGeneration &+= 1
+        isLoadingDetail = false
+        detailErrorMessage = nil
+        let ticket = connectionGeneration
+        isBusy = true
+        editingFileSelectionForID = torrentID
+        defer {
+            if connectionGeneration == ticket {
+                editingFileSelectionForID = nil
+                isBusy = false
+            }
+        }
+
+        do {
+            let current = try await client.torrentDetails(id: torrentID)
+            guard connectionGeneration == ticket,
+                  selectedTorrentIDs == Set([torrentID]) else { return }
+            guard let current,
+                  let displayedHash = displayed.hashString,
+                  !displayedHash.isEmpty,
+                  current.hashString == displayedHash,
+                  let files = current.files,
+                  let stats = current.fileStats,
+                  files.count == stats.count,
+                  files.count == displayedFiles.count,
+                  files.indices.contains(fileIndex),
+                  files[fileIndex].name == displayedFiles[fileIndex].name,
+                  files[fileIndex].length == displayedFiles[fileIndex].length else {
+                throw TransmissionRPCError.invalidFileSelection
+            }
+            guard stats[fileIndex].priority == expectedPriority else {
+                selectedTorrentDetail = current
+                throw TransmissionRPCError.invalidFilePriority
+            }
+
+            try await client.setFilePriority(
+                torrentID: torrentID, fileIndex: fileIndex, priority: priority
+            )
+            guard connectionGeneration == ticket,
+                  selectedTorrentIDs == Set([torrentID]) else { return }
+
+            // Keep the current inspector snapshot visible during verification.
+            let refreshed = try await client.torrentDetails(id: torrentID)
+            guard connectionGeneration == ticket,
+                  selectedTorrentIDs == Set([torrentID]) else { return }
+            guard let refreshed,
+                  let verified = refreshed.fileStats,
+                  verified.indices.contains(fileIndex) else {
+                throw TransmissionRPCError.invalidFileSelection
+            }
+            selectedTorrentDetail = refreshed
+            guard verified[fileIndex].priority == priority else {
+                throw TransmissionRPCError.invalidFilePriority
+            }
+            errorMessage = nil
+            noticeMessage = "File priority updated"
+        } catch {
+            guard connectionGeneration == ticket else { return }
+            errorMessage = error.localizedDescription
+            noticeMessage = nil
+            if selectedTorrentDetail == nil {
+                detailErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func applyFileBatch(
+        torrentID: Int, indices requestedIndices: [Int], action: FileBatchAction
+    ) async {
+        guard let client, !isBusy, torrentID > 0,
+              selectedTorrentIDs == Set([torrentID]),
+              torrents.contains(where: { $0.id == torrentID }),
+              let displayed = selectedTorrentDetail,
+              displayed.id == torrentID,
+              let displayedHash = displayed.hashString, !displayedHash.isEmpty,
+              let displayedFiles = displayed.files,
+              let displayedStats = displayed.fileStats,
+              !displayedFiles.isEmpty,
+              displayedFiles.count == displayedStats.count,
+              !requestedIndices.isEmpty,
+              Set(requestedIndices).count == requestedIndices.count,
+              requestedIndices.allSatisfy({ displayedFiles.indices.contains($0) })
+        else {
+            errorMessage = TransmissionRPCError.invalidFileSelection.localizedDescription
+            return
+        }
+        let indices = requestedIndices.sorted()
+        if case .download = action, strictQueueTorrentIDs.contains(torrentID) {
+            errorMessage = TransmissionRPCError.fileSelectionChanged.localizedDescription
+            return
+        }
+        if case let .priority(value) = action, !(-1...1).contains(value) {
+            errorMessage = TransmissionRPCError.invalidFilePriority.localizedDescription
+            return
+        }
+
+        mutationGeneration &+= 1
+        detailGeneration &+= 1
+        isLoadingDetail = false
+        detailErrorMessage = nil
+        let ticket = connectionGeneration
+        isBusy = true
+        editingFileSelectionForID = torrentID
+        defer {
+            if connectionGeneration == ticket {
+                editingFileSelectionForID = nil
+                isBusy = false
+            }
+        }
+
+        do {
+            guard let current = try await client.torrentDetails(id: torrentID),
+                  connectionGeneration == ticket,
+                  selectedTorrentIDs == Set([torrentID]) else { return }
+            guard current.hashString == displayedHash,
+                  let files = current.files, let stats = current.fileStats,
+                  files.count == displayedFiles.count,
+                  stats.count == displayedStats.count,
+                  zip(files, displayedFiles).allSatisfy({ pair in
+                      pair.0.name == pair.1.name && pair.0.length == pair.1.length
+                  }),
+                  zip(stats, displayedStats).allSatisfy({ pair in
+                      pair.0.wanted == pair.1.wanted && pair.0.priority == pair.1.priority
+                  }) else {
+                selectedTorrentDetail = current
+                throw TransmissionRPCError.fileSelectionChanged
+            }
+
+            switch action {
+            case .download(let download):
+                var desired = stats.map(\.wanted)
+                for index in indices { desired[index] = download }
+                guard desired.contains(true) else {
+                    throw TransmissionRPCError.lastWantedFile
+                }
+                guard desired != stats.map(\.wanted) else { return }
+                let wanted = desired.indices.filter { desired[$0] }
+                let unwanted = desired.indices.filter { !desired[$0] }
+                try await client.setQueueFileSelection(
+                    torrentID: torrentID, wanted: wanted, unwanted: unwanted
+                )
+            case .priority(let value):
+                guard indices.contains(where: { stats[$0].priority != value }) else {
+                    return
+                }
+                try await client.setFilesPriority(
+                    torrentID: torrentID, fileIndices: indices, priority: value
+                )
+            }
+            guard connectionGeneration == ticket,
+                  selectedTorrentIDs == Set([torrentID]) else { return }
+            // Do not blank the inspector while the server confirms this batch.
+            guard let verified = try await client.torrentDetails(id: torrentID),
+                  connectionGeneration == ticket,
+                  selectedTorrentIDs == Set([torrentID]),
+                  verified.hashString == displayedHash,
+                  let postFiles = verified.files,
+                  let postStats = verified.fileStats,
+                  postFiles.count == displayedFiles.count,
+                  postStats.count == displayedStats.count,
+                  zip(postFiles, displayedFiles).allSatisfy({ pair in
+                      pair.0.name == pair.1.name && pair.0.length == pair.1.length
+                  }) else {
+                throw TransmissionRPCError.fileSelectionChanged
+            }
+            selectedTorrentDetail = verified
+            switch action {
+            case .download(let download):
+                guard indices.allSatisfy({ postStats[$0].wanted == download }) else {
+                    throw TransmissionRPCError.fileSelectionChanged
+                }
+                noticeMessage = "File selection updated"
+            case .priority(let value):
+                guard indices.allSatisfy({ postStats[$0].priority == value }) else {
+                    throw TransmissionRPCError.invalidFilePriority
+                }
+                noticeMessage = "File priority updated"
+            }
+            errorMessage = nil
+            // Keep the upper torrent priority summary in sync with the inspector.
+            if let refreshed = try? await client.torrents(),
+               connectionGeneration == ticket {
+                torrents = refreshed
+            }
+        } catch {
+            guard connectionGeneration == ticket else { return }
+            errorMessage = error.localizedDescription
+            noticeMessage = nil
+            if selectedTorrentDetail == nil {
+                detailErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func setStrictFileQueue(torrentID: Int, enabled: Bool) async {
+        guard let client, !isBusy, torrentID > 0,
+              torrents.contains(where: { $0.id == torrentID }) else { return }
+        let ticket = connectionGeneration
+        mutationGeneration &+= 1
+        isBusy = true
+        defer { if connectionGeneration == ticket { isBusy = false } }
+        do {
+            try await strictQueueController.setEnabled(
+                enabled, torrentID: torrentID, endpoint: rpcURL, client: client
+            )
+            guard connectionGeneration == ticket else { return }
+            strictQueueTorrentIDs = strictQueueController.enabledTorrentIDs(endpoint: rpcURL)
+            strictQueuePendingIDs = strictQueueController.pendingTorrentIDs(endpoint: rpcURL)
+            errorMessage = nil
+            noticeMessage = enabled ? "Strict file queue enabled" : "Strict file queue disabled"
+            if selectedTorrentIDs == Set([torrentID]) {
+                await loadSelectedTorrentDetails()
+            }
+        } catch {
+            guard connectionGeneration == ticket else { return }
+            strictQueueTorrentIDs = strictQueueController.enabledTorrentIDs(endpoint: rpcURL)
+            strictQueuePendingIDs = strictQueueController.pendingTorrentIDs(endpoint: rpcURL)
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func advanceStrictFileQueues() async {
+        guard let client, !isBusy, !strictQueueTorrentIDs.isEmpty else { return }
+        let ticket = connectionGeneration
+        mutationGeneration &+= 1
+        isBusy = true
+        defer { if connectionGeneration == ticket { isBusy = false } }
+        do {
+            try await strictQueueController.advance(endpoint: rpcURL, client: client)
+            guard connectionGeneration == ticket else { return }
+            strictQueueTorrentIDs = strictQueueController.enabledTorrentIDs(endpoint: rpcURL)
+            strictQueuePendingIDs = strictQueueController.pendingTorrentIDs(endpoint: rpcURL)
+            if selectedTorrentIDs.count == 1 {
+                await loadSelectedTorrentDetails()
+            }
+            errorMessage = nil
+        } catch {
+            guard connectionGeneration == ticket else { return }
+            strictQueueTorrentIDs = strictQueueController.enabledTorrentIDs(endpoint: rpcURL)
+            strictQueuePendingIDs = strictQueueController.pendingTorrentIDs(endpoint: rpcURL)
+            errorMessage = "Strict file queue paused: " + error.localizedDescription
         }
     }
 
@@ -550,6 +876,14 @@ public final class TreManaModel {
             guard connectionGeneration == ticket else { return }
             torrents = refreshed
             selectedTorrentIDs.formIntersection(Set(refreshed.map(\.id)))
+            let removedIDs = Set(ids).subtracting(Set(refreshed.map(\.id)))
+            if !removedIDs.isEmpty {
+                try? strictQueueController.forgetRemovedTorrents(
+                    endpoint: rpcURL, ids: removedIDs
+                )
+                strictQueueTorrentIDs = strictQueueController.enabledTorrentIDs(endpoint: rpcURL)
+            strictQueuePendingIDs = strictQueueController.pendingTorrentIDs(endpoint: rpcURL)
+            }
             noticeMessage = deleteLocalData
                 ? "Removed torrent(s) and requested deletion of server data"
                 : "Removed torrent(s) from Transmission; files kept"
@@ -558,6 +892,182 @@ public final class TreManaModel {
         } catch {
             guard connectionGeneration == ticket else { return }
             errorMessage = error.localizedDescription
+        }
+    }
+
+
+    /// A fresh, explicit per-torrent snapshot for the remote-path confirmation UI.
+    public func remoteActionDetail(for torrentID: Int) async -> TransmissionTorrentDetail? {
+        guard let client, !isBusy, torrentID > 0,
+              torrents.contains(where: { $0.id == torrentID }) else {
+            errorMessage = TransmissionRPCError.invalidTorrentSelection.localizedDescription
+            return nil
+        }
+        let ticket = connectionGeneration
+        do {
+            let detail = try await client.torrentDetails(id: torrentID)
+            guard connectionGeneration == ticket else { return nil }
+            guard let detail, detail.id == torrentID,
+                  let hash = detail.hashString, !hash.isEmpty else {
+                throw TransmissionRPCError.remoteStateChanged
+            }
+            errorMessage = nil
+            return detail
+        } catch {
+            guard connectionGeneration == ticket else { return nil }
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func moveTorrent(
+        to destination: String,
+        expected: TransmissionTorrentDetail
+    ) async -> Bool {
+        guard let client, !isBusy, expected.id > 0,
+              torrents.contains(where: { $0.id == expected.id }) else {
+            errorMessage = TransmissionRPCError.invalidTorrentSelection.localizedDescription
+            return false
+        }
+
+        let ticket = connectionGeneration
+        isBusy = true
+        mutationGeneration &+= 1
+        var mutationStarted = false
+        defer {
+            if connectionGeneration == ticket { isBusy = false }
+        }
+
+        do {
+            let location = try RemoteTorrentPath.destination(destination)
+            let previous = try RemoteTorrentPath.destination(expected.downloadDir ?? "")
+            guard location != previous else {
+                throw TransmissionRPCError.invalidRemotePath
+            }
+            _ = try await confirmedRemoteSnapshot(expected: expected, client: client)
+            guard connectionGeneration == ticket else { return false }
+            mutationStarted = true
+            try await client.moveTorrent(torrentID: expected.id, destination: location)
+            guard connectionGeneration == ticket else { return false }
+            let verified = try await client.torrentDetails(id: expected.id)
+            guard connectionGeneration == ticket else { return false }
+            guard verified?.hashString == expected.hashString,
+                  verified?.downloadDir == location else {
+                throw TransmissionRPCError.remoteStateChanged
+            }
+            noticeMessage = "Server move confirmed"
+            errorMessage = nil
+            await refreshAfterRemoteAction(client: client, ticket: ticket)
+            return connectionGeneration == ticket
+        } catch {
+            guard connectionGeneration == ticket else { return false }
+            errorMessage = remoteActionError(error, mutationStarted: mutationStarted)
+            noticeMessage = nil
+            return false
+        }
+    }
+
+    public func renameTorrentPath(
+        _ path: String,
+        to name: String,
+        expected: TransmissionTorrentDetail
+    ) async -> Bool {
+        guard let client, !isBusy, expected.id > 0,
+              torrents.contains(where: { $0.id == expected.id }) else {
+            errorMessage = TransmissionRPCError.invalidTorrentSelection.localizedDescription
+            return false
+        }
+
+        let ticket = connectionGeneration
+        isBusy = true
+        mutationGeneration &+= 1
+        var mutationStarted = false
+        defer {
+            if connectionGeneration == ticket { isBusy = false }
+        }
+
+        do {
+            let oldPath = try RemoteTorrentPath.relative(path)
+            let newName = try RemoteTorrentPath.name(name)
+            let parts = oldPath.split(separator: "/")
+            let updatedPath = (parts.dropLast().map(String.init) + [newName])
+                .joined(separator: "/")
+            let snapshotPaths = RemoteTorrentPath.renameCandidates(files: expected.files ?? [])
+            guard snapshotPaths.contains(oldPath), oldPath != updatedPath,
+                  !snapshotPaths.contains(updatedPath) else {
+                throw TransmissionRPCError.remoteStateChanged
+            }
+            let latest = try await confirmedRemoteSnapshot(expected: expected, client: client)
+            guard connectionGeneration == ticket else { return false }
+            guard latest.files?.map(\.name) == expected.files?.map(\.name) else {
+                throw TransmissionRPCError.remoteStateChanged
+            }
+
+            mutationStarted = true
+            try await client.renameTorrentPath(
+                torrentID: expected.id, path: oldPath, name: newName
+            )
+            guard connectionGeneration == ticket else { return false }
+            let verified = try await client.torrentDetails(id: expected.id)
+            guard connectionGeneration == ticket else { return false }
+            let paths = RemoteTorrentPath.renameCandidates(files: verified?.files ?? [])
+            guard verified?.hashString == expected.hashString,
+                  paths.contains(updatedPath), !paths.contains(oldPath) else {
+                throw TransmissionRPCError.remoteStateChanged
+            }
+            noticeMessage = "Server path rename confirmed"
+            errorMessage = nil
+            await refreshAfterRemoteAction(client: client, ticket: ticket)
+            return connectionGeneration == ticket
+        } catch {
+            guard connectionGeneration == ticket else { return false }
+            errorMessage = remoteActionError(error, mutationStarted: mutationStarted)
+            noticeMessage = nil
+            return false
+        }
+    }
+
+    private func remoteActionError(_ error: Error, mutationStarted: Bool) -> String {
+        guard mutationStarted else { return error.localizedDescription }
+        if let remoteError = error as? TransmissionRPCError {
+            switch remoteError {
+            case .serverError(_), .unauthorized:
+                return remoteError.localizedDescription
+            default:
+                break
+            }
+        }
+        return TransmissionRPCError.remoteMutationUnverified.localizedDescription
+    }
+
+    private func confirmedRemoteSnapshot(
+        expected: TransmissionTorrentDetail,
+        client: any TransmissionRPCProviding
+    ) async throws -> TransmissionTorrentDetail {
+        guard expected.id > 0,
+              let hash = expected.hashString, !hash.isEmpty,
+              let current = try await client.torrentDetails(id: expected.id),
+              current.id == expected.id,
+              current.hashString == hash,
+              current.downloadDir == expected.downloadDir else {
+            throw TransmissionRPCError.remoteStateChanged
+        }
+        return current
+    }
+
+    private func refreshAfterRemoteAction(
+        client: any TransmissionRPCProviding, ticket: UInt64
+    ) async {
+        // A successful RPC has already happened; a failed refresh must never
+        // turn the completed remote mutation into an apparent failed command.
+        do {
+            let loaded = try await client.torrents()
+            guard connectionGeneration == ticket else { return }
+            torrents = loaded
+            selectedTorrentIDs.formIntersection(Set(loaded.map(\.id)))
+            await loadSelectedTorrentDetails()
+        } catch {
+            // Automatic polling can retry the non-destructive display refresh.
         }
     }
 
@@ -639,6 +1149,8 @@ public final class TreManaModel {
         errorMessage = nil
         noticeMessage = nil
         password = ""
+        strictQueueTorrentIDs = []
+        strictQueuePendingIDs = []
         isBusy = false
         isRefreshing = false
         mutationGeneration &+= 1

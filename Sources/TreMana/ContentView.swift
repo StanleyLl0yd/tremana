@@ -5,20 +5,25 @@ import UniformTypeIdentifiers
 
 private enum TorrentFilter: Hashable {
     case all
-    case downloading
-    case seeding
+    case active
+    case completed
+    case paused
 }
 
 struct ContentView: View {
-    @Environment(TreManaModel.self) private var model
+    let model: TreManaModel
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appearsActive) private var appearsActive
     @AppStorage(RefreshPreferenceKeys.enabled) private var autoRefreshEnabled = true
     @AppStorage(RefreshPreferenceKeys.mode) private var refreshMode = RefreshMode.adaptive.rawValue
     @AppStorage(RefreshPreferenceKeys.fixedInterval) private var fixedInterval = 10
     @State private var filter: TorrentFilter? = .all
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
     @State private var showingAddTorrent = false
+    @State private var searchText = ""
+    @State private var connectionContentHeight: CGFloat = 300
+    @State private var connectionRequiresScroll = false
+    @AppStorage(ToolbarPresentation.storageKey) private var toolbarPresentation = ToolbarPresentation.iconsAndLabels.rawValue
 
     private var refreshConfiguration: RefreshConfiguration {
         RefreshConfiguration(
@@ -37,11 +42,13 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
+        Group {
+            if model.isConnected {
+                NavigationSplitView(columnVisibility: $columnVisibility) {
             VStack(spacing: 0) {
                 HStack {
-                    Text("LIBRARY")
-                        .font(.caption2.weight(.semibold))
+                    Text("Downloads")
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                     Button {
@@ -53,46 +60,61 @@ struct ContentView: View {
                     .help("Hide Sidebar")
                     .accessibilityLabel("Hide Sidebar")
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.horizontal, 16)
+                .padding(.top, 20)
+                .padding(.bottom, 8)
+
                 List(selection: $filter) {
-                    Label("All Torrents", systemImage: "tray.full")
-                        .tag(TorrentFilter.all)
-                    Label("Downloading", systemImage: "arrow.down.circle")
-                        .tag(TorrentFilter.downloading)
-                    Label("Seeding", systemImage: "arrow.up.circle")
-                        .tag(TorrentFilter.seeding)
+                    sidebarItem("All Torrents", icon: "tray.full", filter: .all,
+                                count: model.torrents.count)
+                    sidebarItem("Active", icon: "arrow.down.circle", filter: .active,
+                                count: model.torrents.filter { [1, 2, 3, 4, 5, 6].contains($0.status) }.count)
+                    sidebarItem("Completed", icon: "checkmark.circle", filter: .completed,
+                                count: model.torrents.filter { $0.percentDone >= 1 }.count)
+                    sidebarItem("Paused", icon: "pause.circle", filter: .paused,
+                                count: model.torrents.filter { $0.status == 0 }.count)
                 }
                 .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
+
             }
+            .background(.ultraThinMaterial)
             .navigationTitle("TreMana")
             .toolbar(removing: .sidebarToggle)
         } detail: {
             VStack(spacing: 0) {
                 TorrentCommandBar(
+                    model: model,
                     showSidebar: columnVisibility == .detailOnly,
                     revealSidebar: { columnVisibility = .all },
-                    add: { showingAddTorrent = true }
+                    add: { showingAddTorrent = true },
+                    presentation: $toolbarPresentation,
+                    searchText: $searchText
                 )
                 Divider()
-                if model.isConnected {
-                    TorrentTableView(filter: filter ?? .all)
-                } else {
-                    if columnVisibility == .detailOnly {
-                        HStack {
-                            Button {
-                                columnVisibility = .all
-                            } label: {
-                                Label("Show Sidebar", systemImage: "sidebar.left")
-                            }
-                            Spacer()
-                        }
-                        .padding(.horizontal, 18)
-                        .padding(.top, 9)
-                    }
-                    ConnectionView()
+                TorrentTableView(model: model, filter: filter ?? .all, searchText: searchText)
+            }
+        }
+            } else {
+                NavigationStack {
+                    ConnectionView(
+                        model: model,
+                        measuredHeight: $connectionContentHeight,
+                        requiresScroll: $connectionRequiresScroll
+                    )
                 }
             }
+        }
+        .background { TreManaWindowTint() }
+        .overlay(alignment: .topLeading) {
+            TreManaWindowSizing(
+                isConnected: model.isConnected,
+                disconnectedContentHeight: connectionContentHeight,
+                onScrollRequirementChange: { connectionRequiresScroll = $0 }
+            )
+            .frame(width: 1, height: 1)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .task(id: refreshLoopIdentity) {
             // SwiftUI cancels the task when connection, phase or settings change.
@@ -125,6 +147,19 @@ struct ContentView: View {
                 await model.refreshSwarm()
             }
         }
+        .task(id: refreshLoopIdentity) {
+            guard model.isConnected else { return }
+            await model.advanceStrictFileQueues()
+            while !Task.isCancelled && model.isConnected {
+                do {
+                    try await Task.sleep(for: .seconds(12))
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled, model.isConnected else { break }
+                await model.advanceStrictFileQueues()
+            }
+        }
         .onChange(of: isWindowForeground) { wasForeground, isForeground in
             if !wasForeground && isForeground,
                model.isConnected && autoRefreshEnabled {
@@ -133,79 +168,161 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showingAddTorrent) {
-            AddTorrentSheet()
+            AddTorrentSheet(model: model)
         }
         .onChange(of: filter) { _, _ in
             model.selectedTorrentIDs.removeAll()
         }
     }
+
+    private func sidebarItem(
+        _ title: String, icon: String, filter: TorrentFilter, count: Int
+    ) -> some View {
+        HStack(spacing: 8) {
+            Label(LocalizedStringKey(title), systemImage: icon)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(count, format: .number)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .tag(filter)
+        .padding(.vertical, 3)
+    }
+}
+
+enum ToolbarPresentation: String, CaseIterable, Identifiable {
+    case icons = "icons"
+    case iconsAndLabels = "icons-and-labels"
+    case labels = "labels"
+
+    static let storageKey = "com.sl.tremana.toolbarPresentation"
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .icons: "Icons only"
+        case .iconsAndLabels: "Icons and labels"
+        case .labels: "Labels only"
+        }
+    }
 }
 
 private struct TorrentCommandBar: View {
-    @Environment(TreManaModel.self) private var model
+    let model: TreManaModel
 
     let showSidebar: Bool
     let revealSidebar: () -> Void
     let add: () -> Void
+    @Binding var presentation: String
+    @Binding var searchText: String
+
+    private var selectedPresentation: ToolbarPresentation {
+        ToolbarPresentation(rawValue: presentation) ?? .iconsAndLabels
+    }
+
+    private var connectionName: String {
+        if let profile = model.savedProfiles.first(where: {
+            $0.id == model.selectedProfileID
+        }) {
+            return profile.name
+        }
+        return URL(string: model.rpcURL)?.host ?? "Transmission"
+    }
 
     var body: some View {
-        HStack(spacing: 4) {
-            CommandButton(title: "Connect", symbol: "network") {
-                Task { await model.connect() }
-            }
-            .disabled(
-                model.isConnected || model.isBusy || model.profilesBusy
-                    || model.rpcURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            )
-            CommandButton(title: "Disconnect", symbol: "network.slash") {
-                model.disconnect()
-            }
-            .disabled(!model.isConnected && !model.isBusy)
-
+        HStack(spacing: 8) {
             if showSidebar {
                 Button(action: revealSidebar) {
-                    Label("Show Sidebar", systemImage: "sidebar.left")
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 14, weight: .medium))
+                        .frame(width: 24, height: 27)
                 }
+                .buttonStyle(.borderless)
                 .help("Show Sidebar")
+                .accessibilityLabel("Show Sidebar")
+                .accessibilityIdentifier("toolbar.reveal-sidebar")
             }
-            CommandButton(title: "Add Torrent", symbol: "plus", action: add)
-                .disabled(model.isBusy)
-            CommandButton(title: "Start", symbol: "play.fill") {
+
+            ToolbarActionButton(
+                title: "Disconnect", symbol: "network.slash",
+                presentation: selectedPresentation, action: model.disconnect
+            )
+            .accessibilityIdentifier("toolbar.disconnect")
+
+            Text(connectionName)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(connectionName)
+
+            Rectangle()
+                .fill(.secondary.opacity(0.4))
+                .frame(width: 1, height: 18)
+
+            ToolbarActionButton(
+                title: "Add Torrent", symbol: "plus",
+                presentation: selectedPresentation, action: add
+            )
+            .disabled(model.isBusy)
+            .accessibilityIdentifier("toolbar.add-torrent")
+
+            ToolbarActionButton(
+                title: "Start", symbol: "play.fill",
+                presentation: selectedPresentation
+            ) {
                 Task { await model.perform(.start) }
             }
             .disabled(model.isBusy || model.selectedTorrentIDs.isEmpty)
-            CommandButton(title: "Pause", symbol: "pause.fill") {
+
+            ToolbarActionButton(
+                title: "Pause", symbol: "pause.fill",
+                presentation: selectedPresentation
+            ) {
                 Task { await model.perform(.stop) }
             }
             .disabled(model.isBusy || model.selectedTorrentIDs.isEmpty)
-            Spacer(minLength: 0)
+
+            Spacer(minLength: 6)
+
+            TextField("Search torrents", text: $searchText)
+                .textFieldStyle(.roundedBorder)
+                .frame(minWidth: 112, idealWidth: 165, maxWidth: 190)
+                .accessibilityLabel("Search torrents")
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 8)
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .font(.subheadline)
+        .padding(.horizontal, 15)
+        .padding(.vertical, 10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 17))
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
         .accessibilityElement(children: .contain)
     }
 }
 
-private struct CommandButton: View {
+private struct ToolbarActionButton: View {
     let title: String
     let symbol: String
+    let presentation: ToolbarPresentation
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 2) {
-                Image(systemName: symbol)
-                    .font(.system(size: 15, weight: .medium))
-                    .frame(height: 18)
-                Text(LocalizedStringKey(title))
-                    .font(.caption2.weight(.medium))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: 7) {
+                if presentation != .labels {
+                    Image(systemName: symbol)
+                        .font(.system(size: 14, weight: .medium))
+                }
+                if presentation != .icons {
+                    Text(LocalizedStringKey(title))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
-            .frame(width: 68, height: 42)
-            .contentShape(RoundedRectangle(cornerRadius: 12))
+            .frame(minHeight: 27)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .help(LocalizedStringKey(title))
@@ -214,93 +331,276 @@ private struct CommandButton: View {
 }
 
 private struct ConnectionView: View {
-    @Environment(TreManaModel.self) private var model
+    let model: TreManaModel
+    @Binding var measuredHeight: CGFloat
+    @Binding var requiresScroll: Bool
+    @State private var editingConnection = false
+
+    /// A stored connection needs only its selector and Connect button. Avoid
+    /// showing an editable RPC form on every launch, especially on short screens.
+    private var showConnectionEditor: Bool {
+        editingConnection || model.savedProfiles.isEmpty || model.selectedProfileID == nil
+    }
 
     var body: some View {
-        @Bindable var form = model
-
-        Form {
-            Section {
-                ConnectionHero()
+        Group {
+            if requiresScroll {
+                ScrollView { connectionForm }
+                    .scrollIndicators(.automatic)
+            } else {
+                connectionForm
             }
-            Section("Saved Profiles") {
-                Picker("Profile", selection: $form.selectedProfileID) {
-                    Text("Custom connection").tag(nil as UUID?)
-                    ForEach(model.savedProfiles) { profile in
-                        Text(profile.name).tag(Optional(profile.id))
+        }
+        .background { TreManaWindowTint() }
+        .navigationTitle("Connection")
+        .task { await model.reloadProfiles() }
+    }
+
+    /// Measure the entire form before deciding whether scrolling is necessary.
+    /// An always-present ScrollView measures the viewport instead on some macOS layouts.
+    private var connectionForm: some View {
+        @Bindable var form = model
+        return VStack(alignment: .leading, spacing: 11) {
+                HStack(spacing: 12) {
+                    ConnectionHero()
+                    Spacer(minLength: 8)
+                    Button {
+                        Task { await model.connect() }
+                    } label: {
+                        if model.isBusy {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("Connect", systemImage: "network")
+                        }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(
+                        model.isConnected || model.isBusy || model.profilesBusy
+                            || model.rpcURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                    .fixedSize()
+                    .accessibilityIdentifier("connection.primary-connect")
                 }
-                .onChange(of: model.selectedProfileID) { _, id in
-                    Task { await model.chooseProfile(id) }
-                }
-                .disabled(model.isBusy || model.profilesBusy)
+                .padding(10)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15))
 
-                TextField("Profile name (optional)", text: $form.profileName)
-                Toggle("Remember this connection", isOn: $form.rememberPassword)
-
-                if model.rememberPassword {
-                    Text("After a successful connection, TreMana saves this profile. Passwords are kept in macOS Keychain, never in app settings.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if model.canReuseSavedPassword && model.rememberPassword
-                    && model.password.isEmpty {
-                    Label("Password saved securely. Leave the field empty to reuse it.", systemImage: "checkmark.shield")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if !model.savedProfiles.isEmpty {
+                    CompactFormSection("Saved Profiles") {
+                        CompactFormRow("Profile") {
+                            Picker("Profile", selection: $form.selectedProfileID) {
+                                Text("Custom connection").tag(nil as UUID?)
+                                ForEach(model.savedProfiles) { profile in
+                                    Text(profile.name).tag(Optional(profile.id))
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(maxWidth: 210)
+                            .onChange(of: model.selectedProfileID) { _, id in
+                                editingConnection = id == nil
+                                Task { await model.chooseProfile(id) }
+                            }
+                            .disabled(model.isBusy || model.profilesBusy)
+                        }
+                        if !showConnectionEditor {
+                            Divider().padding(.leading, 13)
+                            CompactFormRow("Server URL") {
+                                Text(model.rpcURL)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .foregroundStyle(.secondary)
+                                    .help(model.rpcURL)
+                            }
+                        }
+                    }
                 }
 
                 if model.selectedProfileID != nil {
-                    Button("Forget Selected Connection") {
-                        Task { await model.deleteSelectedProfile() }
+                    Button {
+                        editingConnection.toggle()
+                    } label: {
+                        Label(
+                            LocalizedStringKey(editingConnection
+                                ? "Hide connection settings" : "Edit connection"),
+                            systemImage: editingConnection
+                                ? "chevron.up" : "slider.horizontal.3"
+                        )
+                        .font(.subheadline)
                     }
-                    .disabled(model.profilesBusy || model.isBusy)
+                    .buttonStyle(.borderless)
+                    .padding(.horizontal, 4)
+                    .disabled(model.isBusy || model.profilesBusy)
+                    .accessibilityIdentifier("connection.toggle-editor")
                 }
+
+                if showConnectionEditor {
+                    CompactFormSection("Connection settings") {
+                        CompactFormRow("Profile name (optional)") {
+                            TextField("Profile name (optional)", text: $form.profileName)
+                                .textFieldStyle(.plain)
+                                .multilineTextAlignment(.trailing)
+                                .frame(maxWidth: 230)
+                        }
+                        Divider().padding(.leading, 13)
+                        CompactFormRow("Remember this connection") {
+                            Toggle("Remember this connection", isOn: $form.rememberPassword)
+                                .labelsHidden()
+                                .help("After a successful connection, TreMana saves this profile. Passwords are kept in macOS Keychain, never in app settings.")
+                        }
+                        if model.hasMatchingSavedProfile && model.rememberPassword
+                            && model.password.isEmpty {
+                            Divider().padding(.leading, 13)
+                            Label(
+                                LocalizedStringKey(model.canReuseSavedPassword
+                                    ? "Password saved securely. Leave the field empty to reuse it."
+                                    : "Leave the password blank to reuse a saved password, if available."),
+                                systemImage: model.canReuseSavedPassword
+                                    ? "checkmark.shield" : "key.horizontal"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 7)
+                        }
+                        if model.selectedProfileID != nil {
+                            Divider().padding(.leading, 13)
+                            HStack {
+                                Button("Forget Selected Connection") {
+                                    Task { await model.deleteSelectedProfile() }
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(model.profilesBusy || model.isBusy)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 7)
+                        }
+                    }
+
+                    CompactFormSection("Transmission RPC") {
+                        CompactFormRow("Server URL") {
+                            TextField("Server URL", text: $form.rpcURL)
+                                .textContentType(.URL)
+                                .autocorrectionDisabled()
+                                .textFieldStyle(.plain)
+                                .multilineTextAlignment(.trailing)
+                                .frame(maxWidth: 300)
+                        }
+                        Divider().padding(.leading, 13)
+                        CompactFormRow("Username") {
+                            TextField("Username", text: $form.username)
+                                .textFieldStyle(.plain)
+                                .multilineTextAlignment(.trailing)
+                                .frame(maxWidth: 230)
+                        }
+                        Divider().padding(.leading, 13)
+                        CompactFormRow("Password") {
+                            SecureField("Password", text: $form.password)
+                                .textFieldStyle(.plain)
+                                .multilineTextAlignment(.trailing)
+                                .frame(maxWidth: 230)
+                        }
+                        Divider().padding(.leading, 13)
+                        CompactFormRow("Allow unencrypted HTTP (trusted local network only)") {
+                            Toggle(
+                                "Allow unencrypted HTTP (trusted local network only)",
+                                isOn: $form.allowsInsecureHTTP
+                            )
+                            .labelsHidden()
+                        }
+                    }
+                }
+
                 if let profileError = model.profileErrorMessage {
                     Text(profileError)
+                        .font(.caption)
                         .foregroundStyle(.red)
+                        .padding(.horizontal, 4)
+                }
+                if let message = model.errorMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .accessibilityLabel("Connection error: \(message)")
+                        .padding(.horizontal, 4)
                 }
             }
-
-            Section("Transmission RPC") {
-                TextField("Server URL", text: $form.rpcURL)
-                    .textContentType(.URL)
-                    .autocorrectionDisabled()
-                TextField("Username", text: $form.username)
-                SecureField("Password", text: $form.password)
-                Toggle("Allow unencrypted HTTP (trusted local network only)",
-                       isOn: $form.allowsInsecureHTTP)
+            .frame(maxWidth: 604)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity)
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                if AdaptiveWindowHeight.shouldUpdate(
+                    previous: Double(measuredHeight), measured: Double(height)
+                ) {
+                    measuredHeight = height
+                }
             }
-            if let message = model.errorMessage {
-                Text(message)
-                    .foregroundStyle(.red)
-                    .accessibilityLabel("Connection error: \(message)")
-            }
-        }
-        .formStyle(.grouped)
-        .navigationTitle("Connection")
-        .task { await model.reloadProfiles() }
     }
 }
 
 private struct TorrentTableView: View {
-    @Environment(TreManaModel.self) private var model
+    let model: TreManaModel
     let filter: TorrentFilter
-    @State private var inspectorExpanded = false
-    @State private var inspectorTab: InspectorTab = .overview
+    let searchText: String
+    @AppStorage("com.sl.tremana.inspector-tab.v1") private var inspectorTabName = InspectorTab.files.rawValue
+    @AppStorage(InspectorSplitSizing.storageKey) private var inspectorFraction = InspectorSplitSizing.defaultFraction
+    @State private var splitDragStart: Double?
+    @State private var splitDragPreview: Double?
     @State private var pendingVerifyIDs: [Int] = []
     @State private var pendingRemoveIDs: [Int] = []
     @State private var showingVerifyDialog = false
     @State private var showingRemoveDialog = false
-    @SceneStorage("com.sl.tremana.table-columns.v1")
+    @State private var remoteActionRequest: RemoteTorrentActionRequest?
+    @State private var queueRequestID: Int?
+    @State private var queueRequestEnabled = false
+    @State private var showingQueueConfirmation = false
+    @State private var showingPiecesLimitation = false
+    @SceneStorage("com.sl.tremana.table-columns.v2")
     private var columnCustomization: TableColumnCustomization<TransmissionTorrent>
 
+    private var selectedInspectorTab: Binding<InspectorTab> {
+        Binding(
+            get: { InspectorTab(rawValue: inspectorTabName) ?? .files },
+            set: { inspectorTabName = $0.rawValue }
+        )
+    }
+
+    private func adjustInspector(_ drag: DragGesture.Value, totalHeight: Double) {
+        let start = splitDragStart ?? inspectorFraction
+        if splitDragStart == nil { splitDragStart = start }
+        let available = max(1, totalHeight - InspectorSplitSizing.dividerHeight)
+        let proposed = start * available - Double(drag.translation.height)
+        splitDragPreview = InspectorSplitSizing.fraction(
+            forInspectorHeight: proposed, totalHeight: totalHeight
+        )
+    }
+
+    private func finishInspectorDrag() {
+        if let splitDragPreview { inspectorFraction = splitDragPreview }
+        splitDragStart = nil
+        splitDragPreview = nil
+    }
+
     private var filteredTorrents: [TransmissionTorrent] {
+        let filtered: [TransmissionTorrent]
         switch filter {
-        case .all: model.torrents
-        case .downloading: model.torrents.filter { $0.status == 4 }
-        case .seeding: model.torrents.filter { $0.status == 6 }
+        case .all:
+            filtered = model.torrents
+        case .active:
+            filtered = model.torrents.filter { [1, 2, 3, 4, 5, 6].contains($0.status) }
+        case .completed:
+            filtered = model.torrents.filter { $0.percentDone >= 1 }
+        case .paused:
+            filtered = model.torrents.filter { $0.status == 0 }
         }
+        let term = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return filtered }
+        return filtered.filter { $0.name.localizedStandardContains(term) }
     }
 
     private var activeCount: Int {
@@ -323,25 +623,14 @@ private struct TorrentTableView: View {
         @Bindable var observedModel = model
 
         VStack(spacing: 0) {
-            HStack(spacing: 9) {
-                Text("Torrents")
-                    .font(.headline)
-                Text(model.torrents.count, format: .number)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-
-            Divider()
-
-            if inspectorExpanded {
-                TorrentInspectorView(isExpanded: $inspectorExpanded, selectedTab: $inspectorTab)
-                    .frame(maxHeight: .infinity)
-            } else {
-                VSplitView {
-                    Table(
+            GeometryReader { geometry in
+                let availableHeight = Double(geometry.size.height)
+                let sizing = InspectorSplitSizing(
+                    totalHeight: availableHeight,
+                    preferredFraction: splitDragPreview ?? inspectorFraction
+                )
+                VStack(spacing: 0) {
+                Table(
                         filteredTorrents,
                         selection: $observedModel.selectedTorrentIDs,
                         columnCustomization: $columnCustomization
@@ -408,6 +697,48 @@ private struct TorrentTableView: View {
                             } label: {
                                 Label("Copy Magnet Link", systemImage: "link")
                             }
+
+                            Divider()
+
+                            Button {
+                                queueRequestID = id
+                                queueRequestEnabled = !model.strictQueueTorrentIDs.contains(id)
+                                showingQueueConfirmation = true
+                            } label: {
+                                Label(
+                                    LocalizedStringKey(model.strictQueueTorrentIDs.contains(id)
+                                        ? "Stop downloading files in order…"
+                                        : "Download files in order…"),
+                                    systemImage: "list.number"
+                                )
+                            }
+                            .disabled(model.isBusy)
+
+                            Button {
+                                showingPiecesLimitation = true
+                            } label: {
+                                Label("Download pieces in order…", systemImage: "rectangle.split.3x1")
+                            }
+
+                            Divider()
+
+                            Button {
+                                remoteActionRequest = RemoteTorrentActionRequest(
+                                    torrentID: id, kind: .move
+                                )
+                            } label: {
+                                Label("Move Server Data…", systemImage: "folder")
+                            }
+                            .disabled(model.isBusy)
+
+                            Button {
+                                remoteActionRequest = RemoteTorrentActionRequest(
+                                    torrentID: id, kind: .rename
+                                )
+                            } label: {
+                                Label("Rename Server File or Folder…", systemImage: "pencil")
+                            }
+                            .disabled(model.isBusy)
                         }
 
                         Divider()
@@ -420,15 +751,55 @@ private struct TorrentTableView: View {
                         }
                         .disabled(selection.isEmpty || model.isBusy)
                     }
-                    .accessibilityLabel("Transmission torrents")
-                    .alternatingRowBackgrounds(.disabled)
-                    .frame(minHeight: 85)
-                    TorrentInspectorView(isExpanded: $inspectorExpanded, selectedTab: $inspectorTab)
-                        .frame(minHeight: 120, idealHeight: 315)
+                .accessibilityLabel("Transmission torrents")
+                .accessibilityIdentifier("torrents.table")
+                .alternatingRowBackgrounds(.disabled)
+                .frame(height: sizing.torrentsHeight)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .background(alignment: .topLeading) {
+                    TableColumnWidthPersistence(
+                        tableIdentifier: "torrents",
+                        columnIdentifiers: Set(TorrentColumn.allCases.map(\.rawValue)),
+                        titleIdentifiers: TableColumnWidthPersistence.torrentTitleIdentifiers
+                    )
+                    .frame(width: 1, height: 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+
+                Capsule()
+                    .fill(.secondary.opacity(0.5))
+                    .frame(width: 38, height: 3)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: InspectorSplitSizing.dividerHeight)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 1)
+                            .onChanged { adjustInspector($0, totalHeight: availableHeight) }
+                            .onEnded { _ in finishInspectorDrag() }
+                    )
+                    .help("Resize torrent details")
+                    .accessibilityLabel("Resize torrent details")
+                    .accessibilityAdjustableAction { direction in
+                        let delta = direction == .increment ? 0.05 : -0.05
+                        inspectorFraction = InspectorSplitSizing.fraction(
+                            forInspectorHeight: (inspectorFraction + delta)
+                                * max(1, availableHeight - InspectorSplitSizing.dividerHeight),
+                            totalHeight: availableHeight
+                        )
+                    }
+
+                TorrentInspectorView(model: model, selectedTab: selectedInspectorTab)
+                    .frame(height: sizing.inspectorHeight)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 9)
 
-            Divider()
+            Divider().opacity(0.35)
 
             HStack(spacing: 9) {
                 if let footerMessage {
@@ -439,6 +810,10 @@ private struct TorrentTableView: View {
                             Text("Connection remembered securely")
                         } else if footerMessage == "File selection updated" {
                             Text("File selection updated")
+                        } else if footerMessage == "Server move confirmed" {
+                            Text("Server move confirmed")
+                        } else if footerMessage == "Server path rename confirmed" {
+                            Text("Server path rename confirmed")
                         } else {
                             Text(footerMessage)
                         }
@@ -453,16 +828,44 @@ private struct TorrentTableView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 6)
+                if let version = Bundle.main.object(
+                    forInfoDictionaryKey: "CFBundleShortVersionString"
+                ) as? String {
+                    Text("TreMana \(version)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .help("TreMana version \(version)")
+                        .accessibilityLabel("TreMana version \(version)")
+                    Divider().frame(height: 15)
+                }
                 if let server = model.server {
-                    Text("Transmission \(server.version) · RPC \(server.rpcVersion)")
+                    Text("Transmission \(server.version)")
                         .lineLimit(1)
                         .foregroundStyle(.secondary)
                     Divider().frame(height: 15)
-                    Label("\(activeCount)", systemImage: "arrow.down.circle")
-                        .help("Active transfers")
-                    Label("\(seedingCount)", systemImage: "arrow.up.circle")
-                        .help("Seeding torrents")
+                    Label(
+                        ByteCountFormatter.string(
+                            fromByteCount: model.torrents.reduce(Int64(0)) {
+                                $0 &+ max(Int64(0), $1.rateDownload)
+                            },
+                            countStyle: .binary
+                        ) + "/s",
+                        systemImage: "arrow.down"
+                    )
+                    .foregroundStyle(.secondary)
+                    Label(
+                        ByteCountFormatter.string(
+                            fromByteCount: model.torrents.reduce(Int64(0)) {
+                                $0 &+ max(Int64(0), $1.rateUpload)
+                            },
+                            countStyle: .binary
+                        ) + "/s",
+                        systemImage: "arrow.up"
+                    )
+                    .foregroundStyle(.secondary)
                     Divider().frame(height: 15)
+                    Label("\(activeCount)", systemImage: "square.stack")
+                        .help("Active transfers")
                 }
                 if let last = model.lastRefreshAt {
                     Text(last, format: .dateTime.hour().minute().second())
@@ -476,7 +879,29 @@ private struct TorrentTableView: View {
             .padding(.horizontal, 12)
             .frame(height: 34)
         }
-        .navigationTitle("Torrents")
+        .confirmationDialog(
+            "Strict file queue",
+            isPresented: $showingQueueConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button(LocalizedStringKey(queueRequestEnabled
+                ? "Enable ordered file downloading" : "Disable ordered file downloading")) {
+                if let id = queueRequestID {
+                    Task { await model.setStrictFileQueue(torrentID: id, enabled: queueRequestEnabled) }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("When enabled, only the current file downloads. The next file starts after completion while TreMana is connected. If the Mac sleeps or the app closes, the next file waits.")
+        }
+        .alert("Sequential pieces unavailable", isPresented: $showingPiecesLimitation) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Transmission 3.00 / RPC 16 cannot schedule pieces in order. No setting was changed.")
+        }
+        .sheet(item: $remoteActionRequest) { request in
+            RemoteTorrentActionSheet(model: model, request: request)
+        }
         .confirmationDialog(
             "Verify \(pendingVerifyIDs.count) torrent(s)?",
             isPresented: $showingVerifyDialog,
@@ -517,7 +942,7 @@ private enum TorrentSourceMode: Hashable {
 }
 
 private struct AddTorrentSheet: View {
-    @Environment(TreManaModel.self) private var model
+    let model: TreManaModel
     @Environment(\.dismiss) private var dismiss
 
     @State private var mode: TorrentSourceMode = .magnet
